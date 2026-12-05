@@ -1,0 +1,13 @@
+.venv/
+data/
+models/*.onnx
+__pycache__/
+.env
+*.pyc
+# polices déposées par l'utilisateur (licences propres à chacun)
+fonts/*.ttf
+fonts/*.otf
+# identifiants et réglages locaux
+credentials/
+*.secret.json
+.claude/settings.local.json

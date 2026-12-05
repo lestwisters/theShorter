@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+anthropic>=2.17
+faster-whisper
+opencv-python-headless<5
+numpy
+pillow
+imageio-ffmpeg
+httpx
+pywebview
+# Publication YouTube (optionnel)
+google-api-python-client
+google-auth-oauthlib

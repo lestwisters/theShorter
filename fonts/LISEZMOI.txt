@@ -1,0 +1,7 @@
+Déposez ici vos polices (.ttf ou .otf) : elles apparaissent automatiquement dans
+Charte graphique > Police (après rechargement de la page).
+
+Polices gratuites recommandées pour les sous-titres (licence libre OFL, sur fonts.google.com) :
+Montserrat (Black / ExtraBold), Anton, Bebas Neue, Poppins (Black), Archivo Black, Bangers.
+Les fichiers nommés Montserrat-Black.ttf, Anton-Regular.ttf ou BebasNeue-Regular.ttf
+sont reconnus et rangés dans la sélection.

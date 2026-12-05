@@ -1,0 +1,167 @@
+﻿<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>theShorter — clips courts par IA</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="logo">the<b>Shorter</b></div>
+  <nav>
+    <button class="tab active" data-tab="projects">Projets</button>
+    <button class="tab" data-tab="brand">Charte graphique</button>
+    <button class="tab" data-tab="schedule">Planification</button>
+  </nav>
+  <div id="status" class="status"></div>
+</header>
+
+<main>
+  <!-- ================================================================ PROJETS -->
+  <section id="tab-projects" class="view active">
+    <aside class="sidebar">
+      <div class="card">
+        <h3>Nouveau projet</h3>
+        <label class="drop" id="drop">
+          <input type="file" id="file" accept="video/*" hidden>
+          <span id="drop-label">Glissez une vidéo ici<br><small>ou cliquez pour parcourir</small></span>
+        </label>
+        <input id="path" placeholder="…ou chemin local : D:\videos\podcast.mp4">
+        <details>
+          <summary>Options</summary>
+          <div class="grid2">
+            <label>Nombre de clips<span class="n-row"><input type="number" id="o-n" value="5" min="1" max="30" title="Plafond : moins de clips si la vidéo n'a pas assez de bons passages"><button type="button" id="o-n-auto" class="toggle" title="Le logiciel choisit combien de clips faire selon la durée de la vidéo et la qualité des passages">Auto</button></span><small class="muted" id="o-n-hint">au maximum</small></label>
+            <label>Score minimum<select id="o-score"><option value="0">Aucun (garder les meilleurs)</option><option value="50">50 / 100</option><option value="65">65 / 100 (bons)</option><option value="80">80 / 100 (excellents)</option></select></label>
+            <label>Langue<select id="o-lang"><option value="">Auto</option><option value="fr">Français</option><option value="en">Anglais</option><option value="es">Espagnol</option><option value="de">Allemand</option><option value="it">Italien</option><option value="pt">Portugais</option></select></label>
+            <label>Durée min (s)<input type="number" id="o-min" value="20"></label>
+            <label>Durée max (s)<input type="number" id="o-max" value="60"></label>
+            <label>Qualité<select id="o-res"><option value="1080">1080×1920</option><option value="720">720×1280 (rapide)</option></select></label>
+            <label>Transcription<select id="o-whisper"><option value="tiny">tiny (très rapide)</option><option value="base">base</option><option value="small" selected>small</option><option value="medium">medium</option><option value="large-v3">large-v3 (précis)</option></select></label>
+            <label>Sous-titres traduits en<select id="o-translate"><option value="">Langue d'origine</option><option value="fr">Français</option><option value="en">Anglais</option><option value="es">Espagnol</option><option value="de">Allemand</option><option value="it">Italien</option><option value="pt">Portugais</option></select></label>
+          </div>
+          <label>Style des sous-titres<select id="o-style"></select></label>
+          <div class="style-pick"><video id="o-style-pv" autoplay loop muted playsinline></video><span id="o-style-desc" class="muted small"></span></div>
+          <label class="check"><input type="checkbox" id="o-ai" checked> Sélection par IA (Claude)</label>
+          <label class="check"><input type="checkbox" id="o-teaser" checked> Accroche « teaser » en ouverture</label>
+          <label>Consigne pour l'IA (optionnel)<textarea id="o-instr" rows="2" placeholder="Ex. : uniquement les moments drôles, ou tout ce qui parle d'investissement"></textarea></label>
+        </details>
+        <button class="primary" id="go">Générer les clips</button>
+        <div id="upload-progress" class="muted"></div>
+      </div>
+      <h4>Projets</h4>
+      <ul id="jobs" class="jobs"></ul>
+    </aside>
+    <div class="content" id="job-view">
+      <div class="empty">Importez une vidéo longue (podcast, interview, live, cours…) : theShorter repère les meilleurs passages, les recadre en vertical et ajoute des sous-titres animés.</div>
+    </div>
+  </section>
+
+  <!-- ================================================================ CHARTE -->
+  <section id="tab-brand" class="view">
+    <div class="brand-layout">
+      <form id="brand-form" class="card">
+        <h3>Style des sous-titres</h3>
+        <div class="preset-bar">
+          <label>Partir d'un preset<select id="b-preset"></select></label>
+          <button type="button" id="b-save-preset">Enregistrer comme preset…</button>
+          <button type="button" id="b-del-preset" hidden>Supprimer ce preset</button>
+        </div>
+        <label>Animation</label>
+        <div class="presets" id="preset-list"></div>
+        <input type="hidden" name="preset">
+        <label>Police</label>
+        <div class="fonts" id="font-list"></div>
+        <input type="hidden" name="font">
+        <label><span>Zone des sous-titres — ou faites glisser le cadre pointillé sur l'aperçu</span></label>
+        <div class="zone-bar">
+          <button type="button" data-pos="0.2">Haut</button>
+          <button type="button" data-pos="0.5">Centre</button>
+          <button type="button" data-pos="0.7">Bas</button>
+          <button type="button" data-pos="0.82">Tout en bas</button>
+        </div>
+        <div class="grid2">
+          <label><span>Hauteur : <b id="pos-val"></b></span><input type="range" name="position" min="0.1" max="0.95" step="0.01"></label>
+          <label><span>Largeur de la zone : <b id="zw-val"></b></span><input type="range" name="zone_width" min="0.4" max="0.95" step="0.01"></label>
+        </div>
+        <label>Couleurs : palettes prêtes</label>
+        <div class="palettes" id="palettes"></div>
+        <div class="grid3">
+          <label>Texte<input type="color" name="text_color"></label>
+          <label>Mot prononcé<input type="color" name="highlight_color"></label>
+          <label>Mots-clés<input type="color" name="keyword_color"></label>
+          <label>Bloc glissant<input type="color" name="box_color"></label>
+          <label>Contour<input type="color" name="stroke_color"></label>
+          <label>Épaisseur contour<input type="number" name="stroke_width" min="0" max="20"></label>
+        </div>
+        <div class="grid3">
+          <label>Taille<input type="number" name="font_size" min="30" max="160"></label>
+          <label>Mots par phrase<input type="number" name="max_words" min="1" max="8"></label>
+          <label>Accroche : fond<input type="color" name="hook_bg"></label>
+          <label>Accroche : texte<input type="color" name="hook_color"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="uppercase"> Majuscules</label>
+        <label class="check"><input type="checkbox" name="shadow"> Ombre portée</label>
+        <label class="check"><input type="checkbox" name="emojis"> Emojis en rapport avec le texte (animés)</label>
+        <label class="check"><input type="checkbox" name="hook_overlay"> Bandeau d'accroche (3 premières secondes)</label>
+        <label class="check"><input type="checkbox" name="enabled"> Sous-titres activés</label>
+        <button class="primary" type="submit">Enregistrer la charte</button>
+        <span id="brand-saved" class="muted"></span>
+      </form>
+      <div class="phone"><div class="phone-screen" id="preview">
+        <video id="pv-video" autoplay loop muted playsinline></video>
+        <div class="zone-box" id="zone-box" title="Glisser pour placer les sous-titres"><span>Sous-titres</span></div>
+        <div class="pv-loading" id="pv-loading">Rendu de l'aperçu…</div>
+      </div><p class="muted small">Aperçu rendu par le vrai moteur : identique à l'export.</p></div>
+    </div>
+  </section>
+
+  <!-- ================================================================ PLANIFICATION -->
+  <section id="tab-schedule" class="view">
+    <div class="card">
+      <h3>Comptes</h3>
+      <div id="platforms" class="platforms"></div>
+    </div>
+    <div class="card">
+      <h3>Publications programmées</h3>
+      <table class="posts"><thead><tr><th>Date</th><th>Plateforme</th><th>Titre</th><th>Statut</th><th></th></tr></thead><tbody id="posts"></tbody></table>
+    </div>
+  </section>
+</main>
+
+<!-- ================================================================ MODALES -->
+<dialog id="dlg-edit">
+  <form method="dialog" id="edit-form">
+    <h3>Modifier le clip</h3>
+    <div class="grid2">
+      <label>Début (s)<input type="number" step="0.1" name="start"></label>
+      <label>Fin (s)<input type="number" step="0.1" name="end"></label>
+    </div>
+    <label>Titre<input name="title"></label>
+    <label>Texte d'accroche<input name="hook_text"></label>
+    <label>Mots-clés surlignés (séparés par des virgules)<input name="keywords"></label>
+    <div class="grid2">
+      <label>Cadrage<select name="layout"><option value="">Automatique (recommandé)</option><option value="fill">Toujours recadrer serré</option><option value="fit">Plan entier + fond flou</option></select></label>
+      <label>Zone des sous-titres<select name="zone"><option value="">Charte</option><option value="0.2">Haut</option><option value="0.5">Centre</option><option value="0.7">Bas</option><option value="0.82">Tout en bas</option></select></label>
+      <label>Animation<select name="preset"><option value="">Charte</option><option value="karaoke">Karaoké</option><option value="pop">Mot à mot</option><option value="box">Bloc glissant</option><option value="neon">Néon</option><option value="bounce">Rebond</option><option value="minimal">Minimal</option></select></label>
+    </div>
+    <label class="check"><input type="checkbox" name="teaser"> Garder le teaser d'ouverture</label>
+    <menu><button value="cancel">Annuler</button><button class="primary" value="ok">Ré-générer</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-schedule">
+  <form method="dialog" id="schedule-form">
+    <h3>Programmer la publication</h3>
+    <div id="sch-platforms" class="checks"></div>
+    <label>Date et heure<input type="datetime-local" name="when"></label>
+    <label>Titre<input name="title"></label>
+    <label>Description / légende<textarea name="description" rows="4"></textarea></label>
+    <label>Visibilité (YouTube)<select name="privacy"><option value="public">Public</option><option value="unlisted">Non répertorié</option><option value="private">Privé</option></select></label>
+    <menu><button value="cancel">Annuler</button><button class="primary" value="ok">Programmer</button></menu>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
