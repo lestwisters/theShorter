@@ -100,3 +100,65 @@ table.posts { width: 100%; border-collapse: collapse; } .posts td, .posts th { t
 .n-row { display: flex; gap: 6px; } .n-row input { flex: 1; min-width: 0; }
 .n-row input:disabled { opacity: .45; }
 button.toggle { padding: 0 12px; } button.toggle.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+
+/* programmation groupée */
+dialog.wide { width: 620px; }
+.bt-plan { max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; margin: 8px 0; }
+.bt-plan label.bt-row { display: grid; grid-template-columns: 22px 170px 1fr 40px; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; margin: 0; }
+.bt-plan label.bt-row:last-child { border-bottom: 0; }
+.bt-plan .bt-when { font-weight: 600; white-space: nowrap; }
+.bt-plan .bt-off { opacity: .45; }
+.bt-plan .bt-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bt-plan .score { position: static; }
+
+/* fenêtre d'envoi pas à pas */
+#dlg-upload { max-height: 90vh; overflow: auto; }
+.up-section { font-weight: 700; margin: 14px 0 6px; display: flex; gap: 8px; align-items: center; }
+.up-list { max-height: 330px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+label.up-pick { display: grid; grid-template-columns: 22px 40px 1fr; gap: 10px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); margin: 0; cursor: pointer; }
+label.up-pick:last-child { border-bottom: 0; }
+.up-pick img, .up-step img, .up-noimg { width: 40px; height: 71px; object-fit: cover; border-radius: 6px; background: #000; }
+.up-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.up-name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.up-overall { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+.up-overall .progress { flex: 1; margin: 0; }
+.up-overall span { white-space: nowrap; font-weight: 600; }
+.up-steps { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.up-step { display: grid; grid-template-columns: 40px 1fr; gap: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+.up-step.st-publishing { border-color: var(--accent); background: #7c3aed14; }
+.up-step.st-published { border-color: #2be07a66; }
+.up-step.st-error { border-color: var(--err); background: #ff4d4d10; }
+.up-step.st-scheduled { opacity: .75; }
+.up-info { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.up-head { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+.up-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.up-plat { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--line); white-space: nowrap; }
+.up-state { font-size: 13px; }
+.up-info .progress { margin: 2px 0 0; }
+.up-extra { font-size: 12px; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.up-err { color: var(--err); }
+.up-warn { color: var(--warn); }
+.posts .progress { margin: 4px 0 0; height: 5px; }
+.up-step { color: var(--text); }
+.up-step.st-published .up-state { color: var(--accent2); }
+.up-step.st-error .up-state { color: var(--err); }
+.up-step.st-manual .up-state { color: var(--warn); }
+.up-extra a, .posts a { color: var(--accent2); font-weight: 600; }
+
+/* comptes multiples */
+.platform-multi { grid-column: span 2; }
+.acc-list { list-style: none; padding: 0; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
+.acc-list li { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
+.acc-actions { display: flex; gap: 4px; }
+.acc-state { flex-basis: 100%; }
+.acc-state:empty { display: none; }
+.acc-rename { width: 200px; padding: 4px 8px; }
+.acc-add { display: flex; gap: 6px; margin-top: 6px; }
+.acc-add input { flex: 1; padding: 6px 8px; }
+.acc-add button { white-space: nowrap; }
+.acc-list .acc-name b { display: inline; margin: 0; }
+/* hashtags globaux TikTok */
+.tags-global { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.tags-global label b { display: inline; }
+.tag-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 2px; }
+.tag-chip { background: #7c3aed22; color: var(--text); border: 1px solid #7c3aed66; border-radius: 99px; padding: 2px 8px; font-size: 12px; }

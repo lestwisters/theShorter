@@ -162,6 +162,31 @@
   </form>
 </dialog>
 
+<dialog id="dlg-batch" class="wide">
+  <form method="dialog" id="batch-form">
+    <h3>Programmer tous les clips</h3>
+    <div id="bt-platforms" class="checks"></div>
+    <div class="grid2">
+      <label>À partir du<input type="date" name="start"></label>
+      <label>Rythme<select name="per_day"><option value="1">1 clip par jour</option><option value="2">2 clips par jour</option></select></label>
+      <label>Heure<input type="time" name="t1" value="18:00"></label>
+      <label id="bt-t2">2ᵉ heure<input type="time" name="t2" value="12:00"></label>
+      <label>Ordre<select name="order"><option value="score">Meilleurs scores d'abord</option><option value="video">Ordre de la vidéo</option></select></label>
+      <label>Visibilité (YouTube)<select name="privacy"><option value="public">Public</option><option value="unlisted">Non répertorié</option><option value="private">Privé</option></select></label>
+    </div>
+    <label class="check"><input type="checkbox" name="skip" checked> Ignorer les clips déjà programmés</label>
+    <p class="muted small"><b>YouTube et TikTok :</b> les vidéos sont envoyées tout de suite, l'une après l'autre (comptez 10 à 30 min, laissez l'ordinateur allumé jusqu'à la fin), avec l'option « Programmer » de chaque plateforme. Ensuite la mise en ligne se fait toute seule, même ordinateur éteint. TikTok n'accepte que 10 jours à l'avance : les dates plus lointaines sont envoyées automatiquement plus tard.<br>Titre, description et hashtags de chaque clip sont repris automatiquement. Décochez un clip pour l'exclure.</p>
+    <div id="bt-plan" class="bt-plan"></div>
+    <menu><button value="cancel">Annuler</button><button class="primary" value="ok" id="bt-ok">Programmer</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-upload" class="wide">
+  <h3 id="up-title">Envoyer</h3>
+  <div id="up-body"></div>
+  <menu><button type="button" id="up-close">Fermer</button><button type="button" class="primary" id="up-go">Envoyer</button></menu>
+</dialog>
+
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -8,13 +8,16 @@ async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
   if (!r.ok) {
     let msg = r.statusText;
-    try { msg = (await r.json()).detail || msg; } catch {}
+    try {
+      const d = (await r.json()).detail;
+      msg = typeof d === "string" ? d : Array.isArray(d) ? d.map((x) => x.msg || JSON.stringify(x)).join(" ; ") : msg;
+    } catch {}
     throw new Error(msg);
   }
   return r.json();
 }
 
-let state = { current: null, platforms: [], pollTimer: null, status: null };
+let state = { current: null, platforms: [], social: {}, pollTimer: null, status: null };
 
 // ------------------------------------------------------------------ onglets
 $$(".tab").forEach((b) => b.addEventListener("click", () => {
@@ -151,6 +154,7 @@ function renderJob(job, busy) {
         <option value="__keep">Sous-titres : style du projet</option>
         ${stylePresets.map((p) => `<option value="${esc(p.id)}"${p.id === "" ? " selected" : ""}>Sous-titres : ${esc(p.label)}</option>`).join("")}
       </select><button class="small" id="rerender-all">↻ Tout re-générer</button>` : ""}
+      ${!busy && job.clips.some((c) => c.status === "done") ? `<button class="small" id="upload-all">⏫ Envoyer maintenant</button><button class="small" id="schedule-all">📅 Tout programmer</button>` : ""}
       <button class="small" id="del-job">Supprimer</button>
     </div>
     ${job.status === "queued"
@@ -182,7 +186,7 @@ function renderJob(job, busy) {
             ${c.status === "done" ? `<a class="button" href="${base}${c.video}" download><button class="small">⬇ MP4</button></a>
             <a href="${base}${c.srt}" download><button class="small">SRT</button></a>` : ""}
             <button class="small" data-edit="${i}">Modifier</button>
-            ${c.status === "done" ? `<button class="small" data-sched="${i}">Programmer</button>` : ""}
+            ${c.status === "done" ? `<button class="small" data-up="${i}">Envoyer</button> <button class="small" data-sched="${i}">Programmer</button>` : ""}
           </div>
         </div>
       </div>`;
@@ -218,6 +222,11 @@ function renderJob(job, busy) {
   };
   $$("[data-edit]", v).forEach((b) => (b.onclick = () => editClip(job, +b.dataset.edit)));
   $$("[data-sched]", v).forEach((b) => (b.onclick = () => scheduleClip(job, +b.dataset.sched)));
+  const schAll = $("#schedule-all");
+  if (schAll) schAll.onclick = () => scheduleAll(job);
+  const upAll = $("#upload-all");
+  if (upAll) upAll.onclick = () => uploadClips(job);
+  $$("[data-up]", v).forEach((b) => (b.onclick = () => uploadClips(job, [+b.dataset.up])));
 }
 
 // ------------------------------------------------------------------ édition
@@ -250,25 +259,149 @@ function editClip(job, i) {
 }
 
 // ------------------------------------------------------------------ planification
+// cibles de publication : un compte (« youtube:<id> », « tiktok:<id> ») ou une plateforme sans compte
+function targets() {
+  const out = [];
+  for (const p of state.platforms) {
+    if (p.multi) {
+      for (const a of p.accounts || []) out.push({ id: `${p.id}:${a.id}`, platform: p.id, label: `${p.label} · ${a.label}`, configured: a.configured, mode: "api" });
+      if (p.id === "tiktok") out.push({ id: "tiktok", platform: "tiktok", label: "TikTok (à la main)", configured: true, mode: "outbox" });
+    } else out.push({ id: p.id, platform: p.id, label: p.label, configured: p.configured, mode: p.mode });
+  }
+  return out;
+}
+const postTarget = (p) => (p.account_id ? `${p.platform}:${p.account_id}` : p.platform);
+const targetLabel = (id) => (targets().find((t) => t.id === id) || {}).label || id;
+const isNative = (p) => !!p.account_id && (p.platform === "youtube" || p.platform === "tiktok");
+
+function targetChecks(name, checked) {
+  const ts = targets();
+  const def = checked || ts.filter((t) => t.mode === "api" && t.configured).slice(0, 1).map((t) => t.id);
+  return ts.map((t) => {
+    const off = t.mode === "api" && !t.configured;
+    return `<label class="check${off ? " bt-off" : ""}" title="${off ? "Compte à (re)connecter dans l'onglet Planification" : ""}"><input type="checkbox"${name ? ` name="${name}"` : ""} value="${esc(t.id)}"${off ? " disabled" : def.includes(t.id) ? " checked" : ""}> ${esc(t.label)}${t.mode === "outbox" ? " 📥" : off ? " (à connecter)" : " ✅"}</label>`;
+  }).join("") + (ts.some((t) => t.mode === "api" && t.platform !== "facebook") ? "" : `<p class="muted small">Ajoutez vos chaînes YouTube et comptes TikTok dans l'onglet Planification.</p>`);
+}
+
+// même règle que le serveur : « fyp, #PourToi » → ["#fyp", "#PourToi"]
+const normTags = (raw) => [...new Map(raw.split(/[\s,;]+/).map((w) => w.replace(/^#+/, "").replace(/[^\p{L}\p{N}_]/gu, "").slice(0, 50))
+  .filter(Boolean).map((w) => [w.toLowerCase(), "#" + w])).values()].slice(0, 30);
+
 async function loadPlatforms() {
-  state.platforms = await api("/api/platforms");
-  $("#platforms").innerHTML = state.platforms.map((p) => `
+  [state.platforms, state.social] = await Promise.all([api("/api/platforms"), api("/api/social-settings").catch(() => ({}))]);
+  $("#platforms").innerHTML = state.platforms.map((p) => p.multi ? `
+    <div class="platform platform-multi">
+      <b>${esc(p.label)}</b>
+      <p>${esc(p.help)}</p>
+      <ul class="acc-list">${(p.accounts || []).map((a) => `
+        <li data-acc="${esc(a.id)}">
+          <span class="acc-name">${a.configured ? "✅" : "⚠️"} <b>${esc(a.label)}</b>${a.configured ? "" : ` <span class="muted small">non connecté</span>`}</span>
+          <span class="acc-actions">
+            <button class="small" data-acc-connect="${esc(a.id)}">${a.configured ? "Reconnecter" : "Connecter"}</button>
+            <button class="small" data-acc-rename="${esc(a.id)}" title="Renommer">✏️</button>
+            <button class="small" data-acc-del="${esc(a.id)}" title="Retirer ce compte">✕</button>
+          </span>
+          <div class="acc-state muted small" id="acc-state-${esc(a.id)}"></div>
+        </li>`).join("") || `<li class="muted small">Aucun compte pour l'instant.</li>`}</ul>
+      <div class="acc-add">
+        <input placeholder="${p.id === "youtube" ? "Nom de la chaîne (ex. Ma chaîne gaming)" : "Nom du compte (ex. @moncompte)"}" data-acc-new="${p.id}">
+        <button class="small" data-acc-add="${p.id}">+ Ajouter ${p.id === "youtube" ? "une chaîne" : "un compte"}</button>
+      </div>
+      ${p.id === "tiktok" ? `
+      <div class="tags-global">
+        <label for="tt-tags"><b>Hashtags ajoutés à toutes les vidéos TikTok</b></label>
+        <div class="acc-add"><input id="tt-tags" placeholder="ex. #fyp #pourtoi #gaming" value="${esc((state.social.tiktok_tags || []).join(" "))}">
+          <button class="small" id="tt-tags-save">Enregistrer</button></div>
+        <div class="tag-chips" id="tt-tags-chips"></div>
+        <p class="muted small">Ajoutés à la fin de la légende de chaque vidéo TikTok (tous les comptes, y compris celles déjà programmées et pas encore envoyées). Un hashtag déjà présent dans la légende n'est pas répété.</p>
+      </div>` : ""}
+    </div>` : `
     <div class="platform">
       <b>${esc(p.label)} ${p.mode === "api" ? (p.configured ? "✅" : "⚪") : "📥"}</b>
       <p>${esc(p.help)}</p>
-      ${p.id === "youtube" && !p.configured ? `<button class="small" id="yt-connect">Connecter</button>` : ""}
     </div>`).join("");
-  const yt = $("#yt-connect");
-  if (yt) yt.onclick = async () => {
-    try { alert((await api("/api/platforms/youtube/connect", { method: "POST" })).message); } catch (e) { alert(e.message); }
-  };
+
+  const tagsIn = $("#tt-tags");
+  if (tagsIn) {
+    const chips = () => {
+      const tags = normTags(tagsIn.value);
+      const saved = (state.social.tiktok_tags || []).join(" ") === tags.join(" ");
+      $("#tt-tags-chips").innerHTML = tags.map((t) => `<span class="tag-chip">${esc(t)}</span>`).join("") +
+        (tags.length ? "" : `<span class="muted small">Aucun hashtag global.</span>`);
+      $("#tt-tags-save").textContent = saved ? "Enregistré ✓" : "Enregistrer";
+      $("#tt-tags-save").disabled = saved;
+    };
+    const save = async () => {
+      try {
+        state.social = await api("/api/social-settings", { method: "PUT", body: JSON.stringify({ tiktok_tags: normTags(tagsIn.value) }) });
+        tagsIn.value = state.social.tiktok_tags.join(" ");
+        chips();
+      } catch (e) { alert(e.message); }
+    };
+    tagsIn.oninput = chips;
+    tagsIn.onkeydown = (e) => { if (e.key === "Enter") save(); };
+    $("#tt-tags-save").onclick = save;
+    chips();
+  }
+  $$("[data-acc-add]").forEach((b) => (b.onclick = async () => {
+    const input = $(`[data-acc-new="${b.dataset.accAdd}"]`);
+    try {
+      const r = await api("/api/accounts", { method: "POST", body: JSON.stringify({ platform: b.dataset.accAdd, label: input.value }) });
+      input.value = "";
+      await loadPlatforms();
+      watchConnect(r.account.id, r.message);
+    } catch (e) { alert(e.message); }
+  }));
+  $$("[data-acc-new]").forEach((i) => (i.onkeydown = (e) => { if (e.key === "Enter") $(`[data-acc-add="${i.dataset.accNew}"]`).click(); }));
+  $$("[data-acc-connect]").forEach((b) => (b.onclick = async () => {
+    try {
+      const r = await api(`/api/accounts/${b.dataset.accConnect}/connect`, { method: "POST" });
+      watchConnect(b.dataset.accConnect, r.message);
+    } catch (e) { alert(e.message); }
+  }));
+  $$("[data-acc-rename]").forEach((b) => (b.onclick = () => {
+    const li = b.closest("li");
+    const name = li.querySelector(".acc-name b");
+    const input = document.createElement("input");
+    input.value = name.textContent;
+    input.className = "acc-rename";
+    name.replaceWith(input);
+    input.focus();
+    input.select();
+    const save = async () => {
+      if (input.value.trim() && input.value.trim() !== name.textContent) {
+        await api(`/api/accounts/${b.dataset.accRename}`, { method: "PATCH", body: JSON.stringify({ label: input.value }) }).catch((e) => alert(e.message));
+      }
+      loadPlatforms();
+    };
+    input.onkeydown = (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") loadPlatforms(); };
+    input.onblur = save;
+  }));
+  $$("[data-acc-del]").forEach((b) => (b.onclick = async () => {
+    const li = b.closest("li");
+    const label = li.querySelector(".acc-name b").textContent;
+    if (!confirm(`Retirer « ${label} » de theShorter ?\nLa connexion est oubliée sur ce PC (la chaîne / le compte en ligne ne sont pas touchés). Ses publications pas encore envoyées passeront en erreur.`)) return;
+    try { await api(`/api/accounts/${b.dataset.accDel}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
+    loadSchedule();
+  }));
 }
 
-function scheduleClip(job, i) {
+async function watchConnect(accId, msg) {
+  const el = () => $(`#acc-state-${accId}`);
+  if (el()) el().textContent = "⏳ " + msg;
+  for (let k = 0; k < 900; k++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const s = await api(`/api/accounts/${accId}/connect`).catch(() => ({}));
+    if (s.state === "done") { await loadPlatforms(); if (el()) el().textContent = "✅ Connecté."; return; }
+    if (s.state === "error") { await loadPlatforms(); if (el()) el().textContent = "❌ " + s.error; return; }
+  }
+}
+
+async function scheduleClip(job, i) {
+  if (!state.platforms.length) await loadPlatforms();
   const c = job.clips[i];
   const f = $("#schedule-form");
-  $("#sch-platforms").innerHTML = state.platforms.map((p) =>
-    `<label class="check"><input type="checkbox" value="${p.id}"> ${esc(p.label)}${p.mode === "outbox" ? " 📥" : p.configured ? "" : " (non connecté)"}</label>`).join("");
+  $("#sch-platforms").innerHTML = targetChecks("", JSON.parse(localStorage.getItem("batchSchedule") || "{}").platforms);
   const d = new Date(Date.now() + 3600e3);
   d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
   f.when.value = d.toISOString().slice(0, 16);
@@ -282,32 +415,271 @@ function scheduleClip(job, i) {
     const platforms = $$("#sch-platforms input:checked").map((x) => x.value);
     if (!platforms.length) return alert("Choisissez au moins une plateforme.");
     try {
-      await api("/api/schedule", { method: "POST", body: JSON.stringify({
+      const posts = await api("/api/schedule", { method: "POST", body: JSON.stringify({
         job_id: job.id, clip_index: i, platforms, when: f.when.value, title: f.title.value,
         description: f.description.value, privacy: f.privacy.value,
       }) });
-      alert(`Programmé sur ${platforms.length} plateforme(s).`);
+      showUploadProgress(posts.map((x) => x.id), () => `/media/${job.id}/clips/${c.thumb}`,
+        targetLabel);
+    } catch (e) { alert(e.message); }
+  };
+}
+
+// programmation groupée : tous les clips, 1 ou 2 par jour aux heures choisies
+const pad2 = (n) => String(n).padStart(2, "0");
+const isoLocal = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+
+function batchSlots(startDate, times, count, taken = new Set()) {
+  // créneaux successifs à partir du jour choisi, en sautant ceux déjà passés ou déjà occupés
+  const out = [];
+  const [y, m, d] = startDate.split("-").map(Number);
+  const minTs = Date.now() + 5 * 60e3;
+  for (let day = 0; out.length < count && day < 3660; day++) {
+    for (const t of times) {
+      const [hh, mm] = t.split(":").map(Number);
+      const dt = new Date(y, m - 1, d + day, hh, mm);
+      if (dt.getTime() >= minTs && !taken.has(Math.round(dt.getTime() / 60e3)) && out.length < count) out.push(dt);
+    }
+  }
+  return out;
+}
+
+async function scheduleAll(job) {
+  if (!state.platforms.length) await loadPlatforms();
+  const f = $("#batch-form");
+  const saved = JSON.parse(localStorage.getItem("batchSchedule") || "{}");
+  $("#bt-platforms").innerHTML = targetChecks("", saved.platforms);
+  const tomorrow = new Date(Date.now() + 86400e3);
+  f.start.value = `${tomorrow.getFullYear()}-${pad2(tomorrow.getMonth() + 1)}-${pad2(tomorrow.getDate())}`;
+  for (const k of ["per_day", "t1", "t2", "order", "privacy"]) if (saved[k]) f[k].value = saved[k];
+
+  let already = new Set(), taken = new Set();
+  try {
+    const posts = (await api("/api/schedule")).filter((p) => p.status !== "error");
+    already = new Set(posts.filter((p) => p.job_id === job.id).map((p) => p.clip_index));
+    taken = new Set(posts.filter((p) => p.status === "scheduled").map((p) => Math.round(p.scheduled_at / 60)));
+  } catch {}
+  const excluded = new Set();
+
+  const draw = () => {
+    $("#bt-t2").style.display = f.per_day.value === "2" ? "" : "none";
+    const idx = job.clips.map((c, i) => i).filter((i) => job.clips[i].status === "done");
+    if (f.order.value === "score") idx.sort((a, b) => (job.clips[b].score || 0) - (job.clips[a].score || 0));
+    else idx.sort((a, b) => job.clips[a].start - job.clips[b].start);
+    const skipped = (i) => f.skip.checked && already.has(i);
+    const active = idx.filter((i) => !excluded.has(i) && !skipped(i));
+    let times = [f.t1.value || "18:00"];
+    if (f.per_day.value === "2") times.push(f.t2.value || "12:00");
+    times = [...new Set(times)].sort();
+    const slots = f.start.value ? batchSlots(f.start.value, times, active.length, taken) : [];
+    const when = new Map(active.map((i, k) => [i, slots[k]]).filter((x) => x[1]));
+    const fmt = (d) => d.toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    $("#bt-plan").innerHTML = idx.map((i) => {
+      const c = job.clips[i];
+      const on = when.has(i);
+      return `<label class="bt-row${on ? "" : " bt-off"}"><input type="checkbox" data-bt="${i}"${on ? " checked" : ""}${skipped(i) ? " disabled" : ""}>
+        <span class="bt-when">${on ? fmt(when.get(i)) : skipped(i) ? "déjà programmé" : "exclu"}</span><span class="bt-title">${esc(c.title || `Clip ${i + 1}`)}</span><span class="score ${scoreClass(c.score)}">${c.score ?? ""}</span></label>`;
+    }).join("") || `<p class="muted small" style="padding:10px">Aucun clip rendu.</p>`;
+    $$("[data-bt]").forEach((b) => (b.onchange = () => { if (b.checked) excluded.delete(+b.dataset.bt); else excluded.add(+b.dataset.bt); draw(); }));
+    const n = when.size;
+    $("#bt-ok").textContent = n ? `Programmer ${n} clip${n > 1 ? "s" : ""}` : "Programmer";
+    f._plan = active.filter((i) => when.has(i)).map((i) => ({ clip_index: i, when: isoLocal(when.get(i)) }));
+  };
+  for (const k of ["start", "per_day", "t1", "t2", "order", "skip"]) f[k].oninput = f[k].onchange = draw;
+  draw();
+
+  const dlg = $("#dlg-batch");
+  dlg.returnValue = "";
+  dlg.showModal();
+  dlg.onclose = async () => {
+    if (dlg.returnValue !== "ok") return;
+    const platforms = $$("#bt-platforms input:checked").map((x) => x.value);
+    if (!platforms.length) { alert("Choisissez au moins une plateforme."); return; }
+    if (!f._plan.length) { alert("Aucun clip à programmer."); return; }
+    localStorage.setItem("batchSchedule", JSON.stringify({ platforms, per_day: f.per_day.value, t1: f.t1.value, t2: f.t2.value, order: f.order.value, privacy: f.privacy.value }));
+    try {
+      const posts = await api("/api/schedule/batch", { method: "POST", body: JSON.stringify({ job_id: job.id, platforms, items: f._plan, privacy: f.privacy.value }) });
+      showUploadProgress(posts.map((x) => x.id), (x) => (job.clips[x.clip_index] ? `/media/${job.id}/clips/${job.clips[x.clip_index].thumb}` : ""),
+        targetLabel);
     } catch (e) { alert(e.message); }
   };
 }
 
 const STATUS_FR = { scheduled: "Programmé", publishing: "Envoi…", published: "Publié", manual: "Prêt (outbox)", error: "Erreur" };
+let schedTimer = null;
+const postThumb = (p) => `/media/${p.job_id}/clips/clip_${pad2(p.clip_index + 1)}.jpg`;
 async function loadSchedule() {
   await loadPlatforms();
   const posts = await api("/api/schedule");
+  const label = targetLabel;
   $("#posts").innerHTML = posts.map((p) => {
-    let res = {};
-    try { res = JSON.parse(p.result || "{}"); } catch {}
-    const label = (state.platforms.find((x) => x.id === p.platform) || {}).label || p.platform;
+    const l = postLine(p, label(postTarget(p)));
     return `<tr>
       <td>${new Date(p.scheduled_at * 1000).toLocaleString("fr-FR")}</td>
-      <td>${esc(label)}</td><td>${esc(p.title)}</td>
-      <td class="st-${p.status}" title="${esc(p.error || res.path || "")}">${STATUS_FR[p.status] || p.status}${res.url ? ` · <a href="${esc(res.url)}" target="_blank">voir</a>` : ""}${p.error ? " — " + esc(p.error.slice(0, 80)) : ""}</td>
-      <td>${p.status === "scheduled" || p.status === "error" ? `<button class="small" data-now="${p.id}">Publier maintenant</button> <button class="small" data-del="${p.id}">✕</button>` : ""}</td>
+      <td>${esc(l.label)}</td><td>${esc(p.title)}</td>
+      <td class="st-${p.status}">${l.icon} ${esc(l.text)}${p.status === "publishing" ? `<div class="progress"><div style="width:${l.pct}%"></div></div>` : ""}
+        ${l.extra ? `<div class="up-extra">${l.extra}</div>` : ""}</td>
+      <td>${p.status === "scheduled" ? `<button class="small" data-now="${p.id}">Publier maintenant</button> ` : ""}${p.status === "scheduled" || p.status === "error" ? `<button class="small" data-del="${p.id}">✕</button>` : ""}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="5" class="muted">Aucune publication programmée.</td></tr>`;
-  $$("[data-now]").forEach((b) => (b.onclick = async () => { await api(`/api/schedule/${b.dataset.now}/now`, { method: "POST" }); setTimeout(loadSchedule, 1000); }));
-  $$("[data-del]").forEach((b) => (b.onclick = async () => { await api(`/api/schedule/${b.dataset.del}`, { method: "DELETE" }); loadSchedule(); }));
+  const open = (ids) => showUploadProgress(ids, postThumb, label);
+  $$("#posts [data-now]").forEach((b) => (b.onclick = async () => {
+    await api("/api/schedule/publish", { method: "POST", body: JSON.stringify({ ids: [+b.dataset.now] }) });
+    open([+b.dataset.now]);
+  }));
+  $$("#posts [data-retry]").forEach((b) => (b.onclick = async () => {
+    await api("/api/schedule/retry", { method: "POST", body: JSON.stringify({ ids: [+b.dataset.retry] }) });
+    open([+b.dataset.retry]);
+  }));
+  $$("#posts [data-outbox]").forEach((b) => (b.onclick = () => api(`/api/outbox/${b.dataset.outbox}/open`, { method: "POST" })));
+  $$("#posts [data-del]").forEach((b) => (b.onclick = async () => { await api(`/api/schedule/${b.dataset.del}`, { method: "DELETE" }); loadSchedule(); }));
+  // rafraîchissement automatique tant qu'un envoi est en cours ou imminent
+  clearTimeout(schedTimer);
+  const busy = posts.some((p) => p.status === "publishing" || (p.status === "scheduled" && p.scheduled_at * 1000 < Date.now() + 60e3));
+  if ($("#tab-schedule").classList.contains("active") && !$("#dlg-upload").open) schedTimer = setTimeout(loadSchedule, busy ? 1500 : 30000);
+}
+
+// ------------------------------------------------------------------ envoi immédiat, pas à pas
+const POST_DONE = new Set(["published", "manual", "error"]);
+const isWaiting = (p) => (p.retry_at || 0) * 1000 > Date.now() && (p.error || "").startsWith("En attente");
+const fmtDate = (ts) => new Date(ts * 1000).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+// fini du point de vue de la fenêtre d'envoi (rien ne bougera avant longtemps)
+const postSettled = (p) => POST_DONE.has(p.status) || (p.status === "scheduled" && ((p.retry_at || 0) * 1000 > Date.now() || (!isNative(p) && p.scheduled_at * 1000 > Date.now() + 60e3)));
+
+function postLine(p, label) {
+  let res = {};
+  try { res = JSON.parse(p.result || "{}"); } catch {}
+  const pct = Math.round((p.progress || 0) * 100);
+  let icon, text, extra = "";
+  if (p.status === "published" && res.publish_at && res.publish_at * 1000 > Date.now()) {
+    const site = p.platform === "tiktok" ? "TikTok" : "YouTube";
+    icon = "📅"; text = `Envoyé sur ${site} · mise en ligne programmée le ${fmtDate(res.publish_at)}`;
+    if (res.studio) extra += `<a href="${esc(res.studio)}" target="_blank">Voir dans ${site} Studio ↗</a>`;
+    if (res.warning) extra += `<div class="up-warn">⚠ ${esc(res.warning)}</div>`;
+  } else if (p.status === "published") {
+    icon = "✅"; text = res.publish_at ? `En ligne depuis le ${fmtDate(res.publish_at)}` : "Publié";
+    if (res.url) extra += `<a href="${esc(res.url)}" target="_blank">Voir la vidéo ↗</a>`;
+    if (res.warning) extra += `<div class="up-warn">⚠ ${esc(res.warning)}</div>`;
+  } else if (p.status === "manual") {
+    icon = "📥"; text = "Prêt à publier à la main (copié dans le dossier outbox)";
+    extra = `<button class="small" data-outbox="${esc(p.platform)}">Ouvrir le dossier</button>`;
+  } else if (p.status === "error") {
+    icon = "❌"; text = "Échec";
+    extra = `<div class="up-err">${esc(p.error || "Erreur inconnue")}</div><button class="small" data-retry="${p.id}">Réessayer</button>`;
+  } else if (p.status === "publishing") {
+    icon = "⏫"; text = p.step || "Envoi…";
+  } else if (isWaiting(p)) {
+    icon = "🗓"; text = p.error.replace(/^En attente : /, "");
+  } else if ((p.retry_at || 0) * 1000 > Date.now()) {
+    icon = "⏸"; text = p.error || "Nouvel essai plus tard";
+    extra = `<button class="small" data-retry="${p.id}">Réessayer maintenant</button>`;
+  } else if (isNative(p) && p.scheduled_at * 1000 > Date.now() + 60e3) {
+    icon = "⏳"; text = `En attente d'envoi sur ${p.platform === "tiktok" ? "TikTok" : "YouTube"} (mise en ligne le ${fmtDate(p.scheduled_at)})`;
+  } else if (p.scheduled_at * 1000 > Date.now() + 60e3) {
+    const auto = p.platform === "facebook";
+    icon = "🕒"; text = `Programmé le ${fmtDate(p.scheduled_at)} ${auto ? "(publié automatiquement à cette heure-là, laissez theShorter ouvert)" : "(copié dans le dossier à cette heure-là)"}`;
+  } else {
+    icon = "⏳"; text = "En attente (envoi l'un après l'autre)";
+  }
+  return { icon, text, extra, pct, label };
+}
+
+async function uploadClips(job, preselect) {
+  if (!state.platforms.length) await loadPlatforms();
+  const dlg = $("#dlg-upload");
+  const body = $("#up-body");
+  const saved = JSON.parse(localStorage.getItem("uploadNow") || "{}");
+  const done = job.clips.map((c, i) => i).filter((i) => job.clips[i].status === "done");
+  const pre = new Set(preselect || done);
+  const thumb = (i) => `/media/${job.id}/clips/${job.clips[i].thumb}?v=${job.clips[i].version || 0}`;
+  const platLabel = targetLabel;
+
+  // ---- étape 1 : choisir
+  $("#up-title").textContent = "Envoyer les clips maintenant";
+  body.innerHTML = `
+    <p class="muted small">Les clips sont envoyés <b>un par un</b> ; vous voyez l'avancement de chacun.</p>
+    <div class="up-section">1. Où publier ?</div>
+    <div class="checks">${targetChecks("up-plat", saved.platforms)}</div>
+    <p class="muted small">📥 = pas d'envoi automatique : la vidéo et sa légende sont copiées dans un dossier, prêtes à publier à la main.</p>
+    <label>Visibilité (YouTube)<select id="up-privacy"><option value="public">Public</option><option value="unlisted">Non répertorié</option><option value="private">Privé</option></select></label>
+    <div class="up-section">2. Quels clips ? <button type="button" class="small" id="up-all">Tout cocher</button> <button type="button" class="small" id="up-none">Tout décocher</button></div>
+    <div class="up-list">${done.map((i) => `
+      <label class="up-pick"><input type="checkbox" name="up-clip" value="${i}"${pre.has(i) ? " checked" : ""}>
+        <img src="${thumb(i)}" alt=""><span class="up-name"><b>${esc(job.clips[i].title || `Clip ${i + 1}`)}</b><span class="muted small">Clip ${i + 1} · ${Math.round(job.clips[i].duration || job.clips[i].end - job.clips[i].start)} s · score ${job.clips[i].score ?? "–"}</span></span></label>`).join("")}</div>`;
+  $("#up-privacy").value = saved.privacy || "public";
+  const count = () => {
+    const n = $$("input[name=up-clip]:checked").length;
+    $("#up-go").textContent = n ? `Envoyer ${n} clip${n > 1 ? "s" : ""}` : "Envoyer";
+    $("#up-go").disabled = !n;
+  };
+  $$("input[name=up-clip]").forEach((x) => (x.onchange = count));
+  $("#up-all").onclick = () => { $$("input[name=up-clip]").forEach((x) => (x.checked = true)); count(); };
+  $("#up-none").onclick = () => { $$("input[name=up-clip]").forEach((x) => (x.checked = false)); count(); };
+  $("#up-go").style.display = "";
+  $("#up-close").textContent = "Annuler";
+  count();
+  dlg.showModal();
+
+  $("#up-close").onclick = () => dlg.close();
+  $("#up-go").onclick = async () => {
+    const platforms = $$("input[name=up-plat]:checked").map((x) => x.value);
+    const clip_indexes = $$("input[name=up-clip]:checked").map((x) => +x.value);
+    if (!platforms.length) return alert("Choisissez au moins une plateforme.");
+    const privacy = $("#up-privacy").value;
+    localStorage.setItem("uploadNow", JSON.stringify({ platforms, privacy }));
+    let posts;
+    try {
+      posts = await api("/api/publish-now", { method: "POST", body: JSON.stringify({ job_id: job.id, platforms, clip_indexes, privacy }) });
+    } catch (e) { return alert(e.message); }
+    showUploadProgress(posts.map((p) => p.id), (p) => thumbFor(p), platLabel);
+  };
+  const thumbFor = (p) => (p.job_id === job.id && job.clips[p.clip_index] ? thumb(p.clip_index) : "");
+}
+
+// ---- étape 2 : suivre l'envoi (aussi utilisé depuis l'onglet Planification)
+let upTimer = null;
+function showUploadProgress(ids, thumbFor, platLabel) {
+  const dlg = $("#dlg-upload");
+  const body = $("#up-body");
+  if (!dlg.open) dlg.showModal();
+  $("#up-title").textContent = "Envoi en cours";
+  $("#up-go").style.display = "none";
+  $("#up-close").textContent = "Fermer";
+  $("#up-close").onclick = () => dlg.close();
+  dlg.onclose = () => { clearTimeout(upTimer); upTimer = null; if ($("#tab-schedule").classList.contains("active")) loadSchedule(); };
+  const want = new Set(ids);
+
+  const tick = async () => {
+    let posts = [];
+    try { posts = (await api("/api/schedule")).filter((p) => want.has(p.id)); } catch {}
+    posts.sort((a, b) => a.scheduled_at - b.scheduled_at || a.id - b.id);
+    const nDone = posts.filter(postSettled).length;
+    const nErr = posts.filter((p) => p.status === "error" || ((p.retry_at || 0) * 1000 > Date.now() && !isWaiting(p))).length;
+    const all = nDone === posts.length;
+    const overall = posts.length ? posts.reduce((s, p) => s + (postSettled(p) ? 1 : p.progress || 0), 0) / posts.length : 1;
+    $("#up-title").textContent = all ? (nErr ? `Terminé · ${nErr} envoi${nErr > 1 ? "s" : ""} à reprendre` : "Tout est envoyé ✅") : `Envoi en cours… ${nDone}/${posts.length}`;
+    body.innerHTML = `
+      <div class="up-overall"><div class="progress"><div style="width:${overall * 100}%"></div></div>
+        <span>${nDone} / ${posts.length} terminé${nDone > 1 ? "s" : ""}</span></div>
+      <ol class="up-steps">${posts.map((p) => {
+        const l = postLine(p, platLabel(postTarget(p)));
+        const th = thumbFor(p);
+        return `<li class="up-step st-${p.status}">
+          ${th ? `<img src="${th}" alt="">` : `<div class="up-noimg"></div>`}
+          <div class="up-info">
+            <div class="up-head"><b>${esc(p.title)}</b><span class="up-plat">${esc(l.label)}</span></div>
+            <div class="up-state">${l.icon} ${esc(l.text)}</div>
+            ${p.status === "publishing" ? `<div class="progress"><div style="width:${l.pct}%"></div></div>` : ""}
+            ${l.extra ? `<div class="up-extra">${l.extra}</div>` : ""}
+          </div></li>`;
+      }).join("")}</ol>
+      ${all ? "" : `<p class="muted small">Vous pouvez fermer cette fenêtre : l'envoi continue en arrière-plan (suivi dans l'onglet Planification). Laissez theShorter ouvert jusqu'à la fin.</p>`}`;
+    $$("[data-retry]", body).forEach((b) => (b.onclick = async () => { await api("/api/schedule/retry", { method: "POST", body: JSON.stringify({ ids: [+b.dataset.retry] }) }); tick(); }));
+    $$("[data-outbox]", body).forEach((b) => (b.onclick = () => api(`/api/outbox/${b.dataset.outbox}/open`, { method: "POST" })));
+    clearTimeout(upTimer);
+    if (dlg.open && !all) upTimer = setTimeout(tick, 1000);
+  };
+  tick();
 }
 
 // ------------------------------------------------------------------ charte graphique

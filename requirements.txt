@@ -13,3 +13,4 @@ pywebview
 # Publication YouTube (optionnel)
 google-api-python-client
 google-auth-oauthlib
+playwright  # publication TikTok (pilote le Chrome installé)

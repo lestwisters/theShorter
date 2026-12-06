@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, preview, reframe, selector, social, style_presets
+from . import accounts, config, preview, reframe, selector, social, style_presets
 from .captions import PRESETS, CaptionStyle, available_fonts, resolve_font
 from .jobs import DEFAULT_OPTIONS, JobManager
 
@@ -227,45 +227,288 @@ def platforms():
     return social.platforms_status()
 
 
-@app.post("/api/platforms/youtube/connect")
-def connect_youtube():
-    pub = social.PUBLISHERS["youtube"]
-    if not pub.secret.exists():
+class SocialSettingsIn(BaseModel):
+    tiktok_tags: list[str] | str | None = None
+
+
+@app.get("/api/social-settings")
+def get_social_settings():
+    return social.load_settings()
+
+
+@app.put("/api/social-settings")
+def put_social_settings(body: SocialSettingsIn):
+    return social.save_settings(body.model_dump(exclude_none=True))
+
+
+# ---------------------------------------------------------------- comptes (plusieurs chaînes YouTube / comptes TikTok)
+_connect_state: dict[str, dict] = {}  # id du compte → {"state": idle|running|done|error, "error": ""}
+
+
+class AccountIn(BaseModel):
+    platform: str
+    label: str = ""
+
+
+class RenameIn(BaseModel):
+    label: str
+
+
+def _start_connect(acc: dict) -> dict:
+    from . import tiktok
+
+    pub = social.PUBLISHERS[acc["platform"]]
+    if acc["platform"] == "youtube" and not pub.secret.exists():
         raise HTTPException(400, pub.help())
-    threading.Thread(target=pub.connect, daemon=True).start()
-    return {"ok": True, "message": "Une fenêtre d'autorisation Google va s'ouvrir dans votre navigateur."}
+    if acc["platform"] == "tiktok" and not tiktok.installed():
+        raise HTTPException(400, "Playwright n'est pas installé : lancez « .venv\\Scripts\\pip install playwright ».")
+    st = _connect_state.setdefault(acc["id"], {"state": "idle", "error": ""})
+    if st["state"] != "running":
+        def run():
+            st.update(state="running", error="")
+            try:
+                pub.connect(acc["id"])
+                st.update(state="done")
+            except Exception as exc:  # noqa: BLE001
+                st.update(state="error", error=str(exc))
+
+        threading.Thread(target=run, daemon=True).start()
+    if acc["platform"] == "youtube":
+        msg = (f"Une page Google s'ouvre dans votre navigateur : choisissez le compte Google de la chaîne « {acc['label']} » "
+               "puis autorisez l'envoi de vidéos.")
+    else:
+        msg = f"Une fenêtre Chrome s'ouvre : connectez-vous au compte TikTok « {acc['label']} ». Elle se fermera toute seule."
+    return {"ok": True, "account": acc, "message": msg}
+
+
+@app.post("/api/accounts")
+def add_account(body: AccountIn):
+    """Ajoute un compte puis lance sa connexion (page Google ou fenêtre Chrome TikTok)."""
+    try:
+        acc = accounts.add(body.platform, body.label)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    try:
+        return _start_connect(acc)
+    except HTTPException:
+        accounts.remove(acc["id"])
+        raise
+
+
+@app.post("/api/accounts/{acc_id}/connect")
+def reconnect_account(acc_id: str):
+    acc = accounts.get(acc_id)
+    if acc is None:
+        raise HTTPException(404)
+    return _start_connect(acc)
+
+
+@app.get("/api/accounts/{acc_id}/connect")
+def account_connect_status(acc_id: str):
+    return _connect_state.get(acc_id, {"state": "idle", "error": ""})
+
+
+@app.patch("/api/accounts/{acc_id}")
+def rename_account(acc_id: str, body: RenameIn):
+    try:
+        return accounts.rename(acc_id, body.label)
+    except KeyError:
+        raise HTTPException(404) from None
+
+
+@app.delete("/api/accounts/{acc_id}")
+def delete_account(acc_id: str):
+    """Déconnecte le compte (identifiants locaux supprimés). Ses publications en attente passent en erreur."""
+    if accounts.get(acc_id) is None:
+        raise HTTPException(404)
+    if _connect_state.get(acc_id, {}).get("state") == "running":
+        raise HTTPException(409, "Connexion en cours sur ce compte : attendez la fin.")
+    accounts.remove(acc_id)
+    scheduler.orphan(acc_id)
+    return {"ok": True}
+
+
+_tiktok_test: dict = {"state": "idle", "step": "", "result": None, "error": ""}
+
+
+class TikTokTestIn(BaseModel):
+    job_id: str
+    account_id: str
+    clip_index: int = 0
+    when: str | None = None  # ISO local ; vide = demain 18:00
+
+
+@app.post("/api/platforms/tiktok/test")
+def tiktok_dry_run(body: TikTokTestIn):
+    """Essai à blanc : remplit tout sur TikTok Studio (vidéo, légende, date) sans cliquer sur le bouton final."""
+    from datetime import timedelta
+
+    from . import tiktok
+
+    job = jobs.jobs.get(body.job_id)
+    if not job or body.clip_index >= len(job["clips"]) or job["clips"][body.clip_index].get("status") != "done":
+        raise HTTPException(400, "Clip introuvable ou pas encore rendu")
+    if (accounts.get(body.account_id) or {}).get("platform") != "tiktok":
+        raise HTTPException(400, "Compte TikTok inconnu")
+    if _tiktok_test["state"] == "running":
+        raise HTTPException(409, "Un essai est déjà en cours")
+    clip = job["clips"][body.clip_index]
+    when = datetime.fromisoformat(body.when) if body.when else (datetime.now() + timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
+    post = {"title": clip.get("title", ""), "description": _caption(clip), "scheduled_at": when.timestamp(),
+            "account_id": body.account_id, "video_path": str(config.JOBS / job["id"] / "clips" / clip["video"])}
+
+    def step(p: float, s: str) -> None:
+        _tiktok_test["step"] = s
+
+    def run():
+        _tiktok_test.update(state="running", step="Démarrage…", result=None, error="")
+        try:
+            _tiktok_test.update(state="done", result=tiktok.publish(post, step, dry_run=True))
+        except Exception as exc:  # noqa: BLE001
+            _tiktok_test.update(state="error", error=str(exc))
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"ok": True}
+
+
+@app.get("/api/platforms/tiktok/test")
+def tiktok_dry_run_status():
+    return _tiktok_test
 
 
 class ScheduleIn(BaseModel):
     job_id: str
     clip_index: int
-    platforms: list[str]
+    platforms: list[str]  # cibles : « youtube:<compte> », « tiktok:<compte> », « tiktok » (à la main), « instagram »…
     when: str | None = None  # ISO local ; vide = maintenant
     title: str = ""
     description: str = ""
     privacy: str = "public"
 
 
+def _caption(clip: dict) -> str:
+    tags = " ".join(h if h.startswith("#") else "#" + h for h in clip.get("hashtags") or [])
+    return "\n\n".join(x for x in (clip.get("description", ""), tags) if x)
+
+
+def _targets(targets: list[str]) -> list[tuple[str, str]]:
+    out = []
+    for t in dict.fromkeys(targets):  # sans doublons, dans l'ordre
+        try:
+            out.append(social.parse_target(t))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    return out
+
+
+def _schedule_clip(job: dict, index: int, targets: list[str], ts: float, title: str, description: str, privacy: str) -> list[dict]:
+    if index >= len(job["clips"]):
+        raise HTTPException(404)
+    clip = job["clips"][index]
+    if clip.get("status") != "done":
+        raise HTTPException(400, f"Le clip {index + 1} n'est pas encore rendu")
+    video = config.JOBS / job["id"] / "clips" / clip["video"]
+    return [
+        scheduler.add(
+            job_id=job["id"], clip_index=index, video_path=str(video), platform=platform, account_id=acc_id,
+            title=title or clip.get("title", ""), description=description, privacy=privacy,
+            scheduled_at=ts,
+        )
+        for platform, acc_id in _targets(targets)
+    ]
+
+
 @app.post("/api/schedule")
 def schedule(body: ScheduleIn):
     job = jobs.jobs.get(body.job_id)
-    if not job or body.clip_index >= len(job["clips"]):
+    if not job:
         raise HTTPException(404)
-    clip = job["clips"][body.clip_index]
-    if clip.get("status") != "done":
-        raise HTTPException(400, "Le clip n'est pas encore rendu")
-    video = config.JOBS / job["id"] / "clips" / clip["video"]
     ts = datetime.fromisoformat(body.when).timestamp() if body.when else datetime.now().timestamp()
+    return _schedule_clip(job, body.clip_index, body.platforms, ts, body.title, body.description, body.privacy)
+
+
+class BatchItem(BaseModel):
+    clip_index: int
+    when: str  # ISO local
+
+
+class BatchIn(BaseModel):
+    job_id: str
+    platforms: list[str]
+    items: list[BatchItem]
+    privacy: str = "public"
+
+
+@app.post("/api/schedule/batch")
+def schedule_batch(body: BatchIn):
+    """Programme plusieurs clips d'un coup (dates calculées par l'interface : 1 ou 2 par jour)."""
+    job = jobs.jobs.get(body.job_id)
+    if not job:
+        raise HTTPException(404)
+    if not body.platforms:
+        raise HTTPException(400, "Choisissez au moins une plateforme.")
+    _targets(body.platforms)
+    for it in body.items:  # tout vérifier avant d'enregistrer quoi que ce soit
+        if it.clip_index >= len(job["clips"]) or job["clips"][it.clip_index].get("status") != "done":
+            raise HTTPException(400, f"Le clip {it.clip_index + 1} n'est pas encore rendu")
     posts = []
-    for p in body.platforms:
-        if p not in social.PUBLISHERS:
-            raise HTTPException(400, f"Plateforme inconnue : {p}")
-        posts.append(scheduler.add(
-            job_id=job["id"], clip_index=body.clip_index, video_path=str(video), platform=p,
-            title=body.title or clip.get("title", ""), description=body.description, privacy=body.privacy,
-            scheduled_at=ts,
-        ))
+    for it in body.items:
+        clip = job["clips"][it.clip_index]
+        posts += _schedule_clip(job, it.clip_index, body.platforms, datetime.fromisoformat(it.when).timestamp(),
+                                clip.get("title", ""), _caption(clip), body.privacy)
     return posts
+
+
+class UploadIn(BaseModel):
+    job_id: str
+    platforms: list[str]
+    clip_indexes: list[int]
+    privacy: str = "public"
+
+
+@app.post("/api/publish-now")
+def upload_now(body: UploadIn):
+    """Envoi immédiat de plusieurs clips : ils sont publiés un par un, la progression se lit via /api/schedule."""
+    job = jobs.jobs.get(body.job_id)
+    if not job:
+        raise HTTPException(404)
+    if not body.platforms or not body.clip_indexes:
+        raise HTTPException(400, "Choisissez au moins un clip et une plateforme.")
+    _targets(body.platforms)
+    for i in body.clip_indexes:
+        if i >= len(job["clips"]) or job["clips"][i].get("status") != "done":
+            raise HTTPException(400, f"Le clip {i + 1} n'est pas encore rendu")
+    now = datetime.now().timestamp()
+    posts = []
+    for k, i in enumerate(body.clip_indexes):
+        clip = job["clips"][i]
+        posts += _schedule_clip(job, i, body.platforms, now + k * 0.001, clip.get("title", ""), _caption(clip), body.privacy)
+    return posts
+
+
+class IdsIn(BaseModel):
+    ids: list[int]
+
+
+@app.post("/api/schedule/publish")
+def publish_many(body: IdsIn):
+    scheduler.publish_many(body.ids)
+    return {"ok": True}
+
+
+@app.post("/api/schedule/retry")
+def retry_posts(body: IdsIn):
+    scheduler.retry(body.ids)
+    return {"ok": True}
+
+
+@app.post("/api/outbox/{platform}/open")
+def open_outbox(platform: str):
+    folder = config.OUTBOX / Path(platform).name
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.startfile(folder)  # noqa: S606
+    return {"ok": True}
 
 
 @app.get("/api/schedule")
