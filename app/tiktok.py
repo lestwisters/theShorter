@@ -447,9 +447,14 @@ def publish(post: dict, progress, dry_run: bool = False) -> dict:
 
             progress(0.9, "Programmation sur TikTok…" if schedule else "Publication…")
             button.click()
-            confirm = _first(page, CONFIRM_BUTTONS + ['button:has-text("Programmer")', 'button:has-text("Schedule")'], timeout=4)
-            if confirm is not None and confirm != button:
-                confirm.click()
+            # fenêtre de confirmation éventuelle (jamais le bouton principal, qui passe en chargement après le clic)
+            confirm = _first(page, CONFIRM_BUTTONS + ['[role="dialog"] button:has-text("Programmer")',
+                                                       '[role="dialog"] button:has-text("Schedule")'], timeout=4)
+            if confirm is not None and confirm.get_attribute("data-e2e") != "post_video_button":
+                try:
+                    confirm.click(timeout=5000)
+                except Exception:  # noqa: BLE001  (fenêtre déjà refermée)
+                    pass
 
             end = time.time() + 120
             while time.time() < end:

@@ -472,10 +472,11 @@ def schedule(body: ScheduleIn):
 class BatchItem(BaseModel):
     clip_index: int
     when: str  # ISO local
+    job_id: str = ""  # projet du clip (programmation de plusieurs projets d'un coup)
 
 
 class BatchIn(BaseModel):
-    job_id: str
+    job_id: str = ""  # projet par défaut des clips
     platforms: list[str]
     items: list[BatchItem]
     privacy: str = "public"
@@ -487,20 +488,21 @@ class BatchIn(BaseModel):
 
 @app.post("/api/schedule/batch")
 def schedule_batch(body: BatchIn):
-    """Programme plusieurs clips d'un coup (dates calculées par l'interface : 1 ou 2 par jour)."""
-    job = jobs.jobs.get(body.job_id)
-    if not job:
-        raise HTTPException(404)
+    """Programme plusieurs clips d'un coup, d'un ou de plusieurs projets (dates calculées par l'interface)."""
     if not body.platforms:
         raise HTTPException(400, "Choisissez au moins une plateforme.")
     _targets(body.platforms)
     for it in body.items:  # tout vérifier avant d'enregistrer quoi que ce soit
+        job = jobs.jobs.get(it.job_id or body.job_id)
+        if not job:
+            raise HTTPException(404, "Projet introuvable (supprimé ?)")
         if it.clip_index >= len(job["clips"]) or job["clips"][it.clip_index].get("status") != "done":
-            raise HTTPException(400, f"Le clip {it.clip_index + 1} n'est pas encore rendu")
+            raise HTTPException(400, f"Le clip {it.clip_index + 1} de « {job['name']} » n'est pas encore rendu")
     extra = social.save_settings({"youtube_tags": body.youtube_tags, "tiktok_tags": body.tiktok_tags,
                                   "instagram_tags": body.instagram_tags})
     posts = []
     for it in body.items:
+        job = jobs.jobs[it.job_id or body.job_id]
         clip = job["clips"][it.clip_index]
         posts += _schedule_clip(job, it.clip_index, body.platforms, datetime.fromisoformat(it.when).timestamp(),
                                 clip.get("title", ""), None, body.privacy, _platform_tags(clip, extra, body.clip_tags))

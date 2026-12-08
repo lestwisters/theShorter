@@ -107,6 +107,12 @@ $("#go").addEventListener("click", async () => {
 });
 
 // ------------------------------------------------------------------ projets
+$("#schedule-many").onclick = async () => {
+  const jobs = (await api("/api/jobs")).filter((j) => j.n_clips > 0);
+  if (!jobs.length) return alert("Aucun projet avec des clips rendus.");
+  scheduleMany(state.current && jobs.some((j) => j.id === state.current) ? [state.current] : jobs.map((j) => j.id));
+};
+
 async function loadJobs() {
   const jobs = await api("/api/jobs");
   $("#jobs").innerHTML = jobs.map((j) => `
@@ -492,7 +498,10 @@ function batchSlots(startDate, times, count, taken = new Set()) {
   return out;
 }
 
-async function scheduleAll(job) {
+// un projet (bouton du projet) ou plusieurs (bouton « Programmer plusieurs projets ») : 1 ou 2 clips par jour
+const scheduleAll = (job) => scheduleMany([job.id], job);
+
+async function scheduleMany(jobIds, preloaded) {
   if (!state.platforms.length) await loadPlatforms();
   const f = $("#batch-form");
   const saved = JSON.parse(localStorage.getItem("batchSchedule") || "{}");
@@ -510,42 +519,97 @@ async function scheduleAll(job) {
     $("#bt-tt-tags").style.display = on.includes("tiktok") ? "" : "none";
     $("#bt-ig-tags").style.display = on.includes("instagram") ? "" : "none";
   };
-  $$("#bt-platforms input").forEach((x) => (x.onchange = showTags));
+  $$("#bt-platforms input").forEach((x) => (x.onchange = () => { showTags(); draw(); }));
   showTags();
 
-  let already = new Set(), taken = new Set();
+  // projets : ceux qui ont des clips rendus ; on les charge au fur et à mesure qu'on les coche
+  const multi = !preloaded;
+  const loaded = new Map(preloaded ? [[preloaded.id, preloaded]] : []);
+  const chosen = new Set(jobIds);
+  const all = multi ? (await api("/api/jobs")).filter((j) => j.n_clips > 0) : [];
+  $("#bt-heading").textContent = multi ? "Programmer plusieurs projets" : "Programmer tous les clips";
+  $("#bt-projects").style.display = multi ? "" : "none";
+  $("#bt-alt").hidden = $("#bt-par").hidden = !multi;
+  if (!multi && (f.order.value === "alternate" || f.order.value === "parallel")) f.order.value = "score";
+  const loadJob = async (id) => { if (!loaded.has(id)) loaded.set(id, await api(`/api/jobs/${id}`)); return loaded.get(id); };
+  await Promise.all([...chosen].map(loadJob));
+
+  let already = new Set(), busy = new Map();  // minute → comptes déjà occupés à cette minute
   try {
     const posts = (await api("/api/schedule")).filter((p) => p.status !== "error");
-    already = new Set(posts.filter((p) => p.job_id === job.id).map((p) => p.clip_index));
-    taken = new Set(posts.filter((p) => p.status === "scheduled").map((p) => Math.round(p.scheduled_at / 60)));
+    already = new Set(posts.map((p) => `${p.job_id}:${p.clip_index}`));
+    for (const p of posts.filter((p) => p.scheduled_at * 1000 > Date.now())) {
+      const m = Math.round(p.scheduled_at / 60);
+      if (!busy.has(m)) busy.set(m, new Set());
+      busy.get(m).add(postTarget(p));
+    }
   } catch {}
+  const takenFor = (targets) => new Set([...busy].filter(([, t]) => targets.some((x) => t.has(x))).map(([m]) => m));
   const excluded = new Set();
+  const fmt = (d) => d.toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+  const drawProjects = () => {
+    if (!multi) return;
+    $("#bt-projects").innerHTML = `<div class="bt-proj-head"><b>Projets</b>
+        <button type="button" class="small" id="bt-all">Tout cocher</button><button type="button" class="small" id="bt-none">Tout décocher</button></div>
+      <div class="bt-proj-list">${all.map((j) => `<label class="check"><input type="checkbox" data-proj="${esc(j.id)}"${chosen.has(j.id) ? " checked" : ""}>
+        ${esc(j.name)} <span class="muted small">(${j.n_clips} clip${j.n_clips > 1 ? "s" : ""})</span></label>`).join("") || `<p class="muted small">Aucun projet avec des clips.</p>`}</div>`;
+    const setAll = async (on) => { chosen.clear(); if (on) all.forEach((j) => chosen.add(j.id)); await Promise.all([...chosen].map(loadJob)); drawProjects(); draw(); };
+    $("#bt-all").onclick = () => setAll(true);
+    $("#bt-none").onclick = () => setAll(false);
+    $$("[data-proj]").forEach((x) => (x.onchange = async () => {
+      if (x.checked) { chosen.add(x.dataset.proj); await loadJob(x.dataset.proj); } else chosen.delete(x.dataset.proj);
+      draw();
+    }));
+  };
 
   const draw = () => {
     $("#bt-t2").style.display = f.per_day.value === "2" ? "" : "none";
-    const idx = job.clips.map((c, i) => i).filter((i) => job.clips[i].status === "done");
-    if (f.order.value === "score") idx.sort((a, b) => (job.clips[b].score || 0) - (job.clips[a].score || 0));
-    else idx.sort((a, b) => job.clips[a].start - job.clips[b].start);
-    const skipped = (i) => f.skip.checked && already.has(i);
-    const active = idx.filter((i) => !excluded.has(i) && !skipped(i));
+    // clés « projet:numéro » ; ordre : meilleurs scores, ordre des vidéos (projet après projet) ou en alternant les projets
+    const groups = all.length ? all.filter((j) => chosen.has(j.id)).map((j) => loaded.get(j.id)).filter(Boolean)
+      : [...chosen].map((id) => loaded.get(id)).filter(Boolean);
+    const byJob = groups.map((job) => job.clips.map((c, i) => ({ key: `${job.id}:${i}`, job, i, c }))
+      .filter((x) => x.c.status === "done").sort((a, b) => (f.order.value === "video" ? a.c.start - b.c.start : (b.c.score || 0) - (a.c.score || 0))));
+    let items;
+    if (f.order.value === "alternate" || f.order.value === "parallel") {
+      items = [];
+      for (let k = 0; byJob.some((l) => k < l.length); k++) byJob.forEach((l) => { if (k < l.length) items.push(l[k]); });
+    } else {
+      items = byJob.flat();
+      if (f.order.value === "score") items.sort((a, b) => (b.c.score || 0) - (a.c.score || 0));
+    }
+    const skipped = (x) => f.skip.checked && already.has(x.key);
+    const active = items.filter((x) => !excluded.has(x.key) && !skipped(x));
     let times = [f.t1.value || "18:00"];
     if (f.per_day.value === "2") times.push(f.t2.value || "12:00");
     times = [...new Set(times)].sort();
-    const slots = f.start.value ? batchSlots(f.start.value, times, active.length, taken) : [];
-    const when = new Map(active.map((i, k) => [i, slots[k]]).filter((x) => x[1]));
-    const fmt = (d) => d.toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-    $("#bt-plan").innerHTML = idx.map((i) => {
-      const c = job.clips[i];
-      const on = when.has(i);
-      return `<label class="bt-row${on ? "" : " bt-off"}"><input type="checkbox" data-bt="${i}"${on ? " checked" : ""}${skipped(i) ? " disabled" : ""}>
-        <span class="bt-when">${on ? fmt(when.get(i)) : skipped(i) ? "déjà programmé" : "exclu"}</span><span class="bt-title">${esc(c.title || `Clip ${i + 1}`)}</span><span class="score ${scoreClass(c.score)}">${c.score ?? ""}</span></label>`;
-    }).join("") || `<p class="muted small" style="padding:10px">Aucun clip rendu.</p>`;
-    $$("[data-bt]").forEach((b) => (b.onchange = () => { if (b.checked) excluded.delete(+b.dataset.bt); else excluded.add(+b.dataset.bt); draw(); }));
+    const taken = takenFor($$("#bt-platforms input:checked").map((x) => x.value));
+    let when;
+    if (f.order.value === "parallel") {  // chaque projet démarre le même jour, sur les mêmes créneaux
+      when = new Map();
+      for (const l of byJob) {
+        const mine = active.filter((x) => l.includes(x));
+        const s = f.start.value ? batchSlots(f.start.value, times, mine.length, taken) : [];
+        mine.forEach((x, k) => s[k] && when.set(x.key, s[k]));
+      }
+    } else {
+      const slots = f.start.value ? batchSlots(f.start.value, times, active.length, taken) : [];
+      when = new Map(active.map((x, k) => [x.key, slots[k]]).filter((x) => x[1]));
+    }
+    const several = groups.length > 1;
+    $("#bt-plan").innerHTML = items.map((x) => {
+      const on = when.has(x.key);
+      return `<label class="bt-row${on ? "" : " bt-off"}"><input type="checkbox" data-bt="${esc(x.key)}"${on ? " checked" : ""}${skipped(x) ? " disabled" : ""}>
+        <span class="bt-when">${on ? fmt(when.get(x.key)) : skipped(x) ? "déjà programmé" : "exclu"}</span><span class="bt-title">${several ? `<span class="bt-proj">${esc(x.job.name)}</span>` : ""}${esc(x.c.title || `Clip ${x.i + 1}`)}</span><span class="score ${scoreClass(x.c.score)}">${x.c.score ?? ""}</span></label>`;
+    }).join("") || `<p class="muted small" style="padding:10px">${groups.length ? "Aucun clip rendu." : "Cochez au moins un projet."}</p>`;
+    $$("[data-bt]").forEach((b) => (b.onchange = () => { if (b.checked) excluded.delete(b.dataset.bt); else excluded.add(b.dataset.bt); draw(); }));
     const n = when.size;
-    $("#bt-ok").textContent = n ? `Programmer ${n} clip${n > 1 ? "s" : ""}` : "Programmer";
-    f._plan = active.filter((i) => when.has(i)).map((i) => ({ clip_index: i, when: isoLocal(when.get(i)) }));
+    const nProj = new Set(active.filter((x) => when.has(x.key)).map((x) => x.job.id)).size;
+    $("#bt-ok").textContent = n ? `Programmer ${n} clip${n > 1 ? "s" : ""}${nProj > 1 ? ` (${nProj} projets)` : ""}` : "Programmer";
+    f._plan = active.filter((x) => when.has(x.key)).map((x) => ({ job_id: x.job.id, clip_index: x.i, when: isoLocal(when.get(x.key)) }));
   };
   for (const k of ["start", "per_day", "t1", "t2", "order", "skip"]) f[k].oninput = f[k].onchange = draw;
+  drawProjects();
   draw();
 
   const dlg = $("#dlg-batch");
@@ -559,13 +623,15 @@ async function scheduleAll(job) {
     localStorage.setItem("batchSchedule", JSON.stringify({ platforms, per_day: f.per_day.value, t1: f.t1.value, t2: f.t2.value, order: f.order.value, privacy: f.privacy.value, clip_tags: f.clip_tags.checked }));
     try {
       const posts = await api("/api/schedule/batch", { method: "POST", body: JSON.stringify({
-        job_id: job.id, platforms, items: f._plan, privacy: f.privacy.value,
+        platforms, items: f._plan, privacy: f.privacy.value,
         youtube_tags: normTags(f.yt_tags.value), tiktok_tags: normTags(f.tt_tags.value), instagram_tags: normTags(f.ig_tags.value),
         clip_tags: f.clip_tags.checked,
       }) });
       state.social = { ...state.social, youtube_tags: normTags(f.yt_tags.value), tiktok_tags: normTags(f.tt_tags.value), instagram_tags: normTags(f.ig_tags.value) };
-      showUploadProgress(posts.map((x) => x.id), (x) => (job.clips[x.clip_index] ? `/media/${job.id}/clips/${job.clips[x.clip_index].thumb}` : ""),
-        targetLabel);
+      showUploadProgress(posts.map((x) => x.id), (x) => {
+        const j = loaded.get(x.job_id);
+        return j && j.clips[x.clip_index] ? `/media/${j.id}/clips/${j.clips[x.clip_index].thumb}` : "";
+      }, targetLabel);
     } catch (e) { alert(e.message); }
   };
 }

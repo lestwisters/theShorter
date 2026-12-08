@@ -49,7 +49,7 @@
         <button class="primary" id="go">Générer les clips</button>
         <div id="upload-progress" class="muted"></div>
       </div>
-      <h4>Projets</h4>
+      <h4 class="jobs-head">Projets <button type="button" class="small" id="schedule-many" title="Programmer les clips de plusieurs projets d'un coup">📅 Programmer plusieurs projets</button></h4>
       <ul id="jobs" class="jobs"></ul>
     </aside>
     <div class="content" id="job-view">
@@ -167,14 +167,15 @@
 
 <dialog id="dlg-batch" class="wide">
   <form method="dialog" id="batch-form">
-    <h3>Programmer tous les clips</h3>
+    <h3 id="bt-heading">Programmer tous les clips</h3>
+    <div id="bt-projects" class="bt-projects"></div>
     <div id="bt-platforms" class="checks"></div>
     <div class="grid2">
       <label>À partir du<input type="date" name="start"></label>
       <label>Rythme<select name="per_day"><option value="1">1 clip par jour</option><option value="2">2 clips par jour</option></select></label>
       <label>Heure<input type="time" name="t1" value="18:00"></label>
       <label id="bt-t2">2ᵉ heure<input type="time" name="t2" value="12:00"></label>
-      <label>Ordre<select name="order"><option value="score">Meilleurs scores d'abord</option><option value="video">Ordre de la vidéo</option></select></label>
+      <label>Ordre<select name="order"><option value="score">Meilleurs scores d'abord</option><option value="video">Ordre de la vidéo</option><option value="alternate" id="bt-alt">Alterner les projets</option><option value="parallel" id="bt-par">En parallèle (tous les projets aux mêmes heures)</option></select></label>
       <label>Visibilité (YouTube)<select name="privacy"><option value="public">Public</option><option value="unlisted">Non répertorié</option><option value="private">Privé</option></select></label>
     </div>
     <label id="bt-yt-tags">Hashtags YouTube (ajoutés à tous les clips)<input name="yt_tags" placeholder="#shorts #gaming"></label>
