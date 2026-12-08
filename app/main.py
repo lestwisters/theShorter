@@ -91,7 +91,7 @@ def create_job(body: JobIn):
 @app.get("/api/jobs")
 def list_jobs():
     return sorted(
-        ({k: j[k] for k in ("id", "name", "status", "step", "progress", "created")} | {"n_clips": len(j["clips"])}
+        ({k: j[k] for k in ("id", "name", "status", "step", "progress", "created")} | {"n_clips": len(j["clips"]), "resumable": jobs.can_resume(j)}
          for j in jobs.jobs.values()),
         key=lambda j: -j["created"],
     )
@@ -103,7 +103,7 @@ def get_job(job_id: str):
     if not job:
         raise HTTPException(404)
     ahead, current = jobs.queue_ahead(job_id)
-    return {**job, "queue_ahead": ahead, "queue_current": current}
+    return {**job, "queue_ahead": ahead, "queue_current": current, "resumable": jobs.can_resume(job)}
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -118,6 +118,13 @@ def cancel_job(job_id: str):
         raise HTTPException(404)
     jobs.cancel(job_id)
     return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: str):
+    if job_id not in jobs.jobs:
+        raise HTTPException(404)
+    return jobs.resume(job_id)
 
 
 @app.post("/api/jobs/{job_id}/open")
@@ -228,7 +235,11 @@ def platforms():
 
 
 class SocialSettingsIn(BaseModel):
+    youtube_tags: list[str] | str | None = None
     tiktok_tags: list[str] | str | None = None
+    instagram_tags: list[str] | str | None = None
+    tiktok_music: bool | None = None
+    tiktok_music_db: float | None = None
 
 
 @app.get("/api/social-settings")
@@ -258,9 +269,7 @@ def _start_connect(acc: dict) -> dict:
     from . import tiktok
 
     pub = social.PUBLISHERS[acc["platform"]]
-    if acc["platform"] == "youtube" and not pub.secret.exists():
-        raise HTTPException(400, pub.help())
-    if acc["platform"] == "tiktok" and not tiktok.installed():
+    if not tiktok.installed():
         raise HTTPException(400, "Playwright n'est pas installé : lancez « .venv\\Scripts\\pip install playwright ».")
     st = _connect_state.setdefault(acc["id"], {"state": "idle", "error": ""})
     if st["state"] != "running":
@@ -274,8 +283,11 @@ def _start_connect(acc: dict) -> dict:
 
         threading.Thread(target=run, daemon=True).start()
     if acc["platform"] == "youtube":
-        msg = (f"Une page Google s'ouvre dans votre navigateur : choisissez le compte Google de la chaîne « {acc['label']} » "
-               "puis autorisez l'envoi de vidéos.")
+        msg = (f"Une fenêtre Chrome s'ouvre sur YouTube Studio : connectez-vous au compte Google de la chaîne "
+               f"« {acc['label']} » (choisissez la bonne chaîne s'il y en a plusieurs). Elle se fermera toute seule.")
+    elif acc["platform"] == "instagram":
+        msg = (f"Une fenêtre Chrome s'ouvre sur Meta Business Suite : connectez-vous avec le compte Facebook qui gère "
+               f"l'Instagram « {acc['label']} ». Elle se fermera toute seule.")
     else:
         msg = f"Une fenêtre Chrome s'ouvre : connectez-vous au compte TikTok « {acc['label']} ». Elle se fermera toute seule."
     return {"ok": True, "account": acc, "message": msg}
@@ -354,7 +366,10 @@ def tiktok_dry_run(body: TikTokTestIn):
         raise HTTPException(409, "Un essai est déjà en cours")
     clip = job["clips"][body.clip_index]
     when = datetime.fromisoformat(body.when) if body.when else (datetime.now() + timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
-    post = {"title": clip.get("title", ""), "description": _caption(clip), "scheduled_at": when.timestamp(),
+    st = social.load_settings()
+    post = {"music_db": st["tiktok_music_db"] if st["tiktok_music"] else None,
+            "title": clip.get("title", ""), "description": social.caption(social.short_text(clip.get("description", "")), _platform_tags(clip)["tiktok"]),
+            "scheduled_at": when.timestamp(),
             "account_id": body.account_id, "video_path": str(config.JOBS / job["id"] / "clips" / clip["video"])}
 
     def step(p: float, s: str) -> None:
@@ -384,11 +399,25 @@ class ScheduleIn(BaseModel):
     title: str = ""
     description: str = ""
     privacy: str = "public"
+    # hashtags complets par plateforme (champ de la fenêtre) ; absent = ceux du clip + ceux mémorisés
+    youtube_tags: list[str] | None = None
+    tiktok_tags: list[str] | None = None
+    instagram_tags: list[str] | None = None
 
 
 def _caption(clip: dict) -> str:
-    tags = " ".join(h if h.startswith("#") else "#" + h for h in clip.get("hashtags") or [])
-    return "\n\n".join(x for x in (clip.get("description", ""), tags) if x)
+    """Description courte (deux phrases) + hashtags du clip."""
+    return social.caption(social.short_text(clip.get("description", "")), clip.get("hashtags") or [])
+
+
+def _platform_tags(clip: dict, extra: dict | None = None, clip_tags: bool = True) -> dict[str, list[str]]:
+    """Hashtags par plateforme : ceux du clip (option) + ceux choisis pour YouTube / TikTok."""
+    extra = extra if extra is not None else social.load_settings()
+    own = list(clip.get("hashtags") or []) if clip_tags else []
+    return {p: own + list(extra.get(f"{p}_tags") or []) for p in ("youtube", "tiktok", "instagram")} | {"": own}
+
+
+MAX_TAGS = {"youtube": 15}  # au-delà de 15, YouTube ignore tous les hashtags de la description
 
 
 def _targets(targets: list[str]) -> list[tuple[str, str]]:
@@ -401,18 +430,22 @@ def _targets(targets: list[str]) -> list[tuple[str, str]]:
     return out
 
 
-def _schedule_clip(job: dict, index: int, targets: list[str], ts: float, title: str, description: str, privacy: str) -> list[dict]:
+def _schedule_clip(job: dict, index: int, targets: list[str], ts: float, title: str, description: str | None,
+                   privacy: str, tags: dict[str, list[str]] | None = None) -> list[dict]:
+    """description : texte sans hashtags (None = description courte du clip) ; tags : hashtags par plateforme."""
     if index >= len(job["clips"]):
         raise HTTPException(404)
     clip = job["clips"][index]
     if clip.get("status") != "done":
         raise HTTPException(400, f"Le clip {index + 1} n'est pas encore rendu")
     video = config.JOBS / job["id"] / "clips" / clip["video"]
+    text = social.short_text(clip.get("description", "")) if description is None else description
+    tags = tags or _platform_tags(clip)
     return [
         scheduler.add(
             job_id=job["id"], clip_index=index, video_path=str(video), platform=platform, account_id=acc_id,
-            title=title or clip.get("title", ""), description=description, privacy=privacy,
-            scheduled_at=ts,
+            title=title or clip.get("title", ""), privacy=privacy, scheduled_at=ts,
+            description=social.caption(text, tags.get(platform, tags[""]), MAX_TAGS.get(platform, 30)),
         )
         for platform, acc_id in _targets(targets)
     ]
@@ -424,7 +457,16 @@ def schedule(body: ScheduleIn):
     if not job:
         raise HTTPException(404)
     ts = datetime.fromisoformat(body.when).timestamp() if body.when else datetime.now().timestamp()
-    return _schedule_clip(job, body.clip_index, body.platforms, ts, body.title, body.description, body.privacy)
+    if body.clip_index >= len(job["clips"]):
+        raise HTTPException(404)
+    tags = _platform_tags(job["clips"][body.clip_index])
+    if body.youtube_tags is not None:
+        tags["youtube"] = body.youtube_tags
+    if body.tiktok_tags is not None:
+        tags["tiktok"] = body.tiktok_tags
+    if body.instagram_tags is not None:
+        tags["instagram"] = body.instagram_tags
+    return _schedule_clip(job, body.clip_index, body.platforms, ts, body.title, body.description, body.privacy, tags)
 
 
 class BatchItem(BaseModel):
@@ -437,6 +479,10 @@ class BatchIn(BaseModel):
     platforms: list[str]
     items: list[BatchItem]
     privacy: str = "public"
+    youtube_tags: list[str] | None = None  # ajoutés à tous les clips (et mémorisés)
+    tiktok_tags: list[str] | None = None
+    instagram_tags: list[str] | None = None
+    clip_tags: bool = True  # garder aussi les hashtags propres à chaque clip
 
 
 @app.post("/api/schedule/batch")
@@ -451,11 +497,13 @@ def schedule_batch(body: BatchIn):
     for it in body.items:  # tout vérifier avant d'enregistrer quoi que ce soit
         if it.clip_index >= len(job["clips"]) or job["clips"][it.clip_index].get("status") != "done":
             raise HTTPException(400, f"Le clip {it.clip_index + 1} n'est pas encore rendu")
+    extra = social.save_settings({"youtube_tags": body.youtube_tags, "tiktok_tags": body.tiktok_tags,
+                                  "instagram_tags": body.instagram_tags})
     posts = []
     for it in body.items:
         clip = job["clips"][it.clip_index]
         posts += _schedule_clip(job, it.clip_index, body.platforms, datetime.fromisoformat(it.when).timestamp(),
-                                clip.get("title", ""), _caption(clip), body.privacy)
+                                clip.get("title", ""), None, body.privacy, _platform_tags(clip, extra, body.clip_tags))
     return posts
 
 
@@ -482,7 +530,7 @@ def upload_now(body: UploadIn):
     posts = []
     for k, i in enumerate(body.clip_indexes):
         clip = job["clips"][i]
-        posts += _schedule_clip(job, i, body.platforms, now + k * 0.001, clip.get("title", ""), _caption(clip), body.privacy)
+        posts += _schedule_clip(job, i, body.platforms, now + k * 0.001, clip.get("title", ""), None, body.privacy)
     return posts
 
 

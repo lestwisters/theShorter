@@ -51,7 +51,7 @@ Note chaque clip sur 100 (score global) et détaille : hook, flow, value, trend 
 puis justifie le score en une ou deux phrases concrètes qui citent ce qui rend le passage fort ou faible.
 Donne aussi : un titre court, un texte d'accroche à afficher à l'écran pendant les premières secondes \
 (max 8 mots), 3 à 8 mots-clés à mettre en évidence dans les sous-titres (mots exacts présents dans le passage), \
-des emojis associés à certains de ces mots, une description pour la publication et des hashtags.
+des emojis associés à certains de ces mots, une description courte pour la publication (deux phrases maximum) et des hashtags.
 Les horodatages doivent correspondre exactement à la transcription. Ne chevauche pas les clips. \
 Rédige dans la langue de la vidéo."""
 

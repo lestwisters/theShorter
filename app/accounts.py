@@ -1,8 +1,9 @@
-"""Comptes connectés (plusieurs chaînes YouTube, plusieurs comptes TikTok).
+"""Comptes connectés (plusieurs chaînes YouTube, comptes TikTok et comptes Instagram).
 
 Chaque compte a ses propres identifiants dans data/credentials :
-- YouTube : youtube_token_<id>.json (jeton OAuth ; le client OAuth youtube_client_secret.json est commun)
+- YouTube : youtube_<id>/ (profil Chrome connecté à YouTube Studio) + youtube_<id>.connected (id de la chaîne)
 - TikTok  : tiktok_<id>/ (profil Chrome où la session est gardée) + tiktok_<id>.connected
+- Instagram : instagram_<id>/ (profil Chrome connecté à Meta Business Suite) + instagram_<id>.connected
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import uuid
 
 from . import config
 
-MULTI = ("youtube", "tiktok")  # plateformes à comptes multiples
+MULTI = ("youtube", "tiktok", "instagram")  # plateformes à comptes multiples
 FILE = config.CREDENTIALS / "accounts.json"
 _lock = threading.RLock()
 
@@ -24,12 +25,28 @@ def youtube_token(acc_id: str):
     return config.CREDENTIALS / f"youtube_token_{acc_id}.json"
 
 
+def youtube_profile(acc_id: str):
+    return config.CREDENTIALS / f"youtube_{acc_id}"
+
+
+def youtube_marker(acc_id: str):
+    return config.CREDENTIALS / f"youtube_{acc_id}.connected"
+
+
 def tiktok_profile(acc_id: str):
     return config.CREDENTIALS / f"tiktok_{acc_id}"
 
 
 def tiktok_marker(acc_id: str):
     return config.CREDENTIALS / f"tiktok_{acc_id}.connected"
+
+
+def instagram_profile(acc_id: str):
+    return config.CREDENTIALS / f"instagram_{acc_id}"
+
+
+def instagram_marker(acc_id: str):
+    return config.CREDENTIALS / f"instagram_{acc_id}.connected"
 
 
 def _save(items: list[dict]) -> None:
@@ -77,7 +94,7 @@ def add(platform: str, label: str) -> dict:
     if platform not in MULTI:
         raise ValueError("Plateforme sans comptes multiples")
     label = (label or "").strip()[:60] or f"Compte {len(of(platform)) + 1}"
-    prefix = "yt" if platform == "youtube" else "tt"
+    prefix = {"youtube": "yt", "tiktok": "tt", "instagram": "ig"}[platform]
     acc = {"id": f"{prefix}{uuid.uuid4().hex[:6]}", "platform": platform, "label": label, "created": time.time()}
     with _lock:
         items = all_accounts()
@@ -109,6 +126,8 @@ def remove(acc_id: str) -> None:
         _save([a for a in items if a["id"] != acc_id])
     youtube_token(acc_id).unlink(missing_ok=True)
     tiktok_marker(acc_id).unlink(missing_ok=True)
-    prof = tiktok_profile(acc_id)
-    if prof.is_dir() and prof.parent == config.CREDENTIALS:
-        shutil.rmtree(prof, ignore_errors=True)
+    instagram_marker(acc_id).unlink(missing_ok=True)
+    youtube_marker(acc_id).unlink(missing_ok=True)
+    for prof in (tiktok_profile(acc_id), instagram_profile(acc_id), youtube_profile(acc_id)):
+        if prof.is_dir() and prof.parent == config.CREDENTIALS:
+            shutil.rmtree(prof, ignore_errors=True)

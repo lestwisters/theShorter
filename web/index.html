@@ -156,7 +156,10 @@
     <div id="sch-platforms" class="checks"></div>
     <label>Date et heure<input type="datetime-local" name="when"></label>
     <label>Titre<input name="title"></label>
-    <label>Description / légende<textarea name="description" rows="4"></textarea></label>
+    <label>Description (deux phrases)<textarea name="description" rows="3"></textarea></label>
+    <label id="sch-yt-tags">Hashtags YouTube<input name="yt_tags" placeholder="#shorts #gaming"></label>
+    <label id="sch-tt-tags">Hashtags TikTok<input name="tt_tags" placeholder="#fyp #pourtoi"></label>
+    <label id="sch-ig-tags">Hashtags Instagram<input name="ig_tags" placeholder="#reels #gaming"></label>
     <label>Visibilité (YouTube)<select name="privacy"><option value="public">Public</option><option value="unlisted">Non répertorié</option><option value="private">Privé</option></select></label>
     <menu><button value="cancel">Annuler</button><button class="primary" value="ok">Programmer</button></menu>
   </form>
@@ -174,8 +177,12 @@
       <label>Ordre<select name="order"><option value="score">Meilleurs scores d'abord</option><option value="video">Ordre de la vidéo</option></select></label>
       <label>Visibilité (YouTube)<select name="privacy"><option value="public">Public</option><option value="unlisted">Non répertorié</option><option value="private">Privé</option></select></label>
     </div>
+    <label id="bt-yt-tags">Hashtags YouTube (ajoutés à tous les clips)<input name="yt_tags" placeholder="#shorts #gaming"></label>
+    <label id="bt-tt-tags">Hashtags TikTok (ajoutés à tous les clips)<input name="tt_tags" placeholder="#fyp #pourtoi"></label>
+    <label id="bt-ig-tags">Hashtags Instagram (ajoutés à tous les clips)<input name="ig_tags" placeholder="#reels #gaming"></label>
+    <label class="check"><input type="checkbox" name="clip_tags" checked> Ajouter aussi les hashtags propres à chaque clip</label>
     <label class="check"><input type="checkbox" name="skip" checked> Ignorer les clips déjà programmés</label>
-    <p class="muted small"><b>YouTube et TikTok :</b> les vidéos sont envoyées tout de suite, l'une après l'autre (comptez 10 à 30 min, laissez l'ordinateur allumé jusqu'à la fin), avec l'option « Programmer » de chaque plateforme. Ensuite la mise en ligne se fait toute seule, même ordinateur éteint. TikTok n'accepte que 10 jours à l'avance : les dates plus lointaines sont envoyées automatiquement plus tard.<br>Titre, description et hashtags de chaque clip sont repris automatiquement. Décochez un clip pour l'exclure.</p>
+    <p class="muted small"><b>YouTube, TikTok et Instagram :</b> les vidéos sont envoyées tout de suite, l'une après l'autre (comptez 10 à 30 min, laissez l'ordinateur allumé jusqu'à la fin), avec l'option « Programmer » de chaque plateforme. Ensuite la mise en ligne se fait toute seule, même ordinateur éteint. TikTok n'accepte que 10 jours à l'avance et Instagram 28 jours : les dates plus lointaines sont envoyées automatiquement plus tard.<br>Le titre de chaque clip est repris, avec une description courte (ses deux premières phrases). Décochez un clip pour l'exclure.</p>
     <div id="bt-plan" class="bt-plan"></div>
     <menu><button value="cancel">Annuler</button><button class="primary" value="ok" id="bt-ok">Programmer</button></menu>
   </form>

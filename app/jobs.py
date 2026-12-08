@@ -42,6 +42,7 @@ class JobManager:
         self.q: "queue.Queue[tuple[str, str, dict]]" = queue.Queue()
         self.cancelled: set[str] = set()
         self.active: str | None = None
+        self.waiting: set[str] = set()  # projets ayant un traitement complet en file
         pending = []
         for d in config.JOBS.iterdir():
             f = d / "job.json"
@@ -59,7 +60,7 @@ class JobManager:
         for job in sorted(pending, key=lambda j: j["created"]):
             job.update(status="queued", step="En file d'attente (reprise)")
             self._save(job)
-            self.q.put(("process", job["id"], {"resume": True}))
+            self._enqueue(job["id"], resume=True)
         threading.Thread(target=self._worker, daemon=True).start()
 
     # ------------------------------------------------------------------ persistance
@@ -95,7 +96,33 @@ class JobManager:
         with self.lock:
             self.jobs[job["id"]] = job
             self._save(job)
-        self.q.put(("process", job["id"], {}))
+        self._enqueue(job["id"])
+        return job
+
+    def _enqueue(self, job_id: str, resume: bool = False) -> None:
+        self.waiting.add(job_id)
+        self.q.put(("process", job_id, {"resume": resume}))
+
+    def is_stalled(self, job: dict) -> bool:
+        """Projet marqué en cours/en file mais que plus rien ne traite."""
+        return job["status"] in ("queued", "running") and self.active != job["id"] and job["id"] not in self.waiting
+
+    def can_resume(self, job: dict) -> bool:
+        return job["status"] in ("error", "cancelled") or self.is_stalled(job)
+
+    def resume(self, job_id: str) -> dict:
+        """Relance un projet interrompu (erreur, annulation, fermeture) en gardant transcription et clips rendus."""
+        job = self.jobs[job_id]
+        if not self.can_resume(job):
+            return job
+        with self.lock:
+            for c in job["clips"]:
+                if c.get("status") in ("cancelled", "error", "running"):
+                    c["status"] = "queued"
+        self._update(job, status="queued", step="En file d'attente (reprise)", error="")
+        self.cancelled.discard(job_id)
+        if job_id not in self.waiting:  # sinon le traitement déjà en file s'en charge
+            self._enqueue(job_id, resume=True)
         return job
 
     def rerender(self, job_id: str, index: int, changes: dict) -> dict:
@@ -158,6 +185,8 @@ class JobManager:
     def _worker(self) -> None:
         while True:
             kind, job_id, args = self.q.get()
+            if kind == "process":
+                self.waiting.discard(job_id)
             job = self.jobs.get(job_id)
             if not job or job["id"] in self.cancelled:
                 self.cancelled.discard(job_id)

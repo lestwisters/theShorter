@@ -10,7 +10,5 @@ pillow
 imageio-ffmpeg
 httpx
 pywebview
-# Publication YouTube (optionnel)
-google-api-python-client
-google-auth-oauthlib
-playwright  # publication TikTok (pilote le Chrome installé)
+
+playwright  # publication YouTube, TikTok, Instagram (pilote le Chrome installé)

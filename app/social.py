@@ -1,10 +1,10 @@
 """Planification et publication sociale.
 
 Connecteurs :
-- YouTube (Shorts)  : API YouTube Data v3, OAuth « application installée » (client_secret.json fourni par l'utilisateur).
+- YouTube (Shorts), TikTok, Instagram (Reels) : leurs studios web pilotés par Playwright dans Chrome
+  (app/youtube.py, app/tiktok.py, app/instagram.py), avec leur option « Programmer ».
 - Facebook (Page)   : Graph API, jeton de Page dans .env (FB_PAGE_ID / FB_PAGE_TOKEN).
-- TikTok, Instagram, LinkedIn, X : publication via leurs API soumise à validation d'application par chaque
-  plateforme. Tant qu'aucun connecteur n'est branché, le post planifié est déposé à l'heure prévue dans
+- LinkedIn, X (et TikTok / Instagram « à la main ») : le post planifié est déposé à l'heure prévue dans
   data/outbox/<plateforme>/ (vidéo + légende prête à copier) et marqué « à publier manuellement ».
 Chaque connecteur implémente `configured()` et `publish(post) -> dict` : en ajouter un se fait ici.
 """
@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from . import accounts, config
@@ -50,15 +50,46 @@ def load_settings() -> dict:
         data = json.loads(SETTINGS.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         data = {}
-    return {"tiktok_tags": normalize_tags(data.get("tiktok_tags", []))}
+    out = {k: normalize_tags(data.get(k, [])) for k in TAG_KEYS}
+    # TikTok : un son proposé par TikTok, choisi au hasard, ajouté sous la voix (volume en dB)
+    out["tiktok_music"] = bool(data.get("tiktok_music", True))
+    try:
+        out["tiktok_music_db"] = max(-60.0, min(0.0, float(data.get("tiktok_music_db", -20))))
+    except (TypeError, ValueError):
+        out["tiktok_music_db"] = -20.0
+    return out
+
+
+TAG_KEYS = ("youtube_tags", "tiktok_tags", "instagram_tags")
 
 
 def save_settings(data: dict) -> dict:
     cur = load_settings()
-    if "tiktok_tags" in data:
-        cur["tiktok_tags"] = normalize_tags(data["tiktok_tags"])
+    for k in TAG_KEYS:
+        if data.get(k) is not None:
+            cur[k] = normalize_tags(data[k])
+    if data.get("tiktok_music") is not None:
+        cur["tiktok_music"] = bool(data["tiktok_music"])
+    if data.get("tiktok_music_db") is not None:
+        cur["tiktok_music_db"] = max(-60.0, min(0.0, float(data["tiktok_music_db"])))
     SETTINGS.write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding="utf-8")
     return cur
+
+
+def short_text(text: str, sentences: int = 2, limit: int = 300) -> str:
+    """Garde les deux premières phrases (descriptions de publication courtes)."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    parts = re.split(r"(?<=[.!?…])\s+", text)
+    out = " ".join(parts[:sentences])
+    if len(out) > limit:
+        out = out[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return out
+
+
+def caption(description: str, tags: list[str], max_tags: int = 30) -> str:
+    """Description + hashtags (sans répéter ceux déjà écrits dans le texte)."""
+    tags = missing_tags(description, normalize_tags(tags))[:max_tags]
+    return "\n\n".join(x for x in ((description or "").strip(), " ".join(tags)) if x)
 
 
 def missing_tags(text: str, tags: list[str]) -> list[str]:
@@ -104,122 +135,40 @@ def _account(post: dict, platform: str) -> str:
 
 
 class YouTubePublisher(Publisher):
+    """Shorts envoyés par YouTube Studio piloté par Playwright (voir app/youtube.py) : pas de jeton ni de quota d'API."""
     name = "youtube"
-    schedules_natively = True  # envoi immédiat en privé + publishAt : YouTube met en ligne à l'heure prévue
+    schedules_natively = True  # envoi immédiat avec « Programmer » : YouTube met en ligne à l'heure prévue
     multi = True
-    SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
-    secret = config.CREDENTIALS / "youtube_client_secret.json"
 
     def configured(self, acc_id: str = "") -> bool:
+        from . import tiktok
+        if not tiktok.installed():
+            return False
         if acc_id:
-            return accounts.youtube_token(acc_id).exists()
-        return any(accounts.youtube_token(a["id"]).exists() for a in accounts.of("youtube"))
+            return accounts.youtube_marker(acc_id).exists()
+        return any(accounts.youtube_marker(a["id"]).exists() for a in accounts.of("youtube"))
 
     def help(self) -> str:
-        if not self.secret.exists():
-            return "Placez votre client OAuth Google (type « Application de bureau ») dans data/credentials/youtube_client_secret.json, puis ajoutez une chaîne."
-        return "Ajoutez une chaîne : Google vous demande de choisir le compte. Une chaîne par compte Google."
-
-    def _creds(self, acc_id: str, interactive: bool = False):
-        from google.auth.transport.requests import Request
-        from google.oauth2.credentials import Credentials
-        from google_auth_oauthlib.flow import InstalledAppFlow
-
-        token = accounts.youtube_token(acc_id)
-        label = (accounts.get(acc_id) or {}).get("label", "")
-        creds = None
-        if token.exists() and not interactive:
-            creds = Credentials.from_authorized_user_file(str(token), self.SCOPES)
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-            except Exception as exc:  # noqa: BLE001  (jeton révoqué ou expiré : 7 jours en mode test Google)
-                raise RuntimeError(f"Connexion YouTube « {label} » expirée : cliquez sur « Reconnecter » dans l'onglet Planification.") from exc
-        if not creds or not creds.valid:
-            if not interactive:
-                raise RuntimeError(f"La chaîne YouTube « {label} » n'est pas connectée.")
-            if not self.secret.exists():
-                raise RuntimeError(self.help())
-            flow = InstalledAppFlow.from_client_secrets_file(str(self.secret), self.SCOPES)
-            # select_account : Google laisse choisir le compte (indispensable pour plusieurs chaînes)
-            creds = flow.run_local_server(port=0, prompt="select_account consent", open_browser=True)
-        token.write_text(creds.to_json(), encoding="utf-8")
-        return creds
+        return ("Ajoutez une chaîne : une fenêtre Chrome s'ouvre sur YouTube Studio, connectez-vous au compte Google "
+                "de la chaîne, elle se ferme toute seule. Pas de quota : autant de vidéos que YouTube en accepte.")
 
     def connect(self, acc_id: str) -> None:
-        self._creds(acc_id, interactive=True)
+        from . import youtube
+        youtube.connect(acc_id)
 
     def publish(self, post: dict, progress=None) -> dict:
-        from googleapiclient.discovery import build
-        from googleapiclient.errors import HttpError
-        from googleapiclient.http import MediaFileUpload
-
-        acc_id = _account(post, "youtube")
+        from . import tiktok, youtube
         progress = progress or (lambda p, s: None)
-        progress(0.0, "Connexion à YouTube…")
-        yt = build("youtube", "v3", credentials=self._creds(acc_id), cache_discovery=False)
-        title = (post["title"] or "Short")[:95]
-        if "#shorts" not in (title + post["description"]).lower():
-            title = f"{title} #Shorts"[:100]
-        body = {
-            "snippet": {"title": title, "description": post["description"], "categoryId": "22"},
-            "status": {"privacyStatus": post.get("privacy") or "public", "selfDeclaredMadeForKids": False},
-        }
-        publish_at = None
-        if post["scheduled_at"] > time.time() + 120 and (post.get("privacy") or "public") == "public":
-            # programmation native YouTube : la vidéo reste privée puis passe publique à l'heure dite
-            publish_at = datetime.fromtimestamp(post["scheduled_at"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            body["status"].update(privacyStatus="private", publishAt=publish_at)
-        req = yt.videos().insert(
-            part="snippet,status", body=body,
-            media_body=MediaFileUpload(post["video_path"], mimetype="video/mp4", chunksize=2 * 1024 * 1024, resumable=True),
-        )
-        size = Path(post["video_path"]).stat().st_size
-        progress(0.01, f"Envoi de la vidéo ({size / 1e6:.1f} Mo)…")
-        resp = None
+        acc_id = _account(post, "youtube")
+        if not tiktok.installed():
+            raise RuntimeError("Playwright n'est pas installé : YouTube ne peut pas être publié automatiquement.")
+        if not self.configured(acc_id):
+            raise RuntimeError(f"La chaîne YouTube « {accounts.get(acc_id)['label']} » n'est pas connectée : "
+                               "cliquez sur « Connecter » dans l'onglet Planification.")
         try:
-            while resp is None:
-                status, resp = req.next_chunk(num_retries=3)
-                if status:
-                    progress(status.progress(), f"Envoi de la vidéo : {status.progress() * 100:.0f} % de {size / 1e6:.1f} Mo")
-        except HttpError as exc:
-            msg, temporary = _youtube_error(exc)
-            raise (RetryLater if temporary else RuntimeError)(msg) from None
-        progress(1.0, "Vidéo reçue par YouTube (traitement en cours chez YouTube)")
-        st = resp.get("status", {})
-        privacy = st.get("privacyStatus", "")
-        out = {"url": f"https://youtube.com/shorts/{resp['id']}", "id": resp["id"], "privacy": privacy,
-               "studio": f"https://studio.youtube.com/video/{resp['id']}/edit"}
-        if publish_at:
-            out["publish_at"] = post["scheduled_at"]
-            if not st.get("publishAt"):
-                out["warning"] = ("YouTube a reçu la vidéo mais n'a pas accepté la date de mise en ligne "
-                                  "(application Google non validée ?). Programmez-la dans YouTube Studio.")
-        elif privacy and privacy != (post.get("privacy") or "public"):
-            out["warning"] = (f"YouTube a mis la vidéo en « {privacy} » : les applications Google non validées "
-                              "ne peuvent publier qu'en privé. Passez-la en public dans YouTube Studio.")
-        return out
-
-
-def _youtube_error(exc) -> tuple[str, bool]:
-    """Message lisible + indique si l'échec est temporaire (on réessaiera tout seul)."""
-    try:
-        data = json.loads(exc.content.decode("utf-8"))
-        err = data["error"]
-        reason = (err.get("errors") or [{}])[0].get("reason", "")
-        msg = err.get("message", "")
-    except Exception:  # noqa: BLE001
-        return f"YouTube : {exc}", False
-    hints = {
-        "quotaExceeded": "quota journalier de l'API YouTube atteint (environ 6 vidéos par jour, toutes chaînes confondues).",
-        "uploadLimitExceeded": "limite d'envoi de la chaîne atteinte.",
-        "rateLimitExceeded": "trop d'envois rapprochés.",
-        "youtubeSignupRequired": "ce compte Google n'a pas de chaîne YouTube : créez-la sur youtube.com.",
-        "forbidden": "accès refusé : reconnectez la chaîne.",
-        "invalidPublishAt": "date de mise en ligne refusée (trop proche ou passée).",
-    }
-    temporary = reason in ("quotaExceeded", "uploadLimitExceeded", "rateLimitExceeded")
-    return "YouTube : " + hints.get(reason, f"{msg} ({reason})" if reason else msg), temporary
+            return youtube.publish(post, progress)
+        except youtube.LimitReached as exc:  # limite d'envoi de la chaîne : on réessaie dans quelques heures
+            raise RetryLater(f"{exc} Nouvel essai automatique dans 6 h.", at=time.time() + 6 * 3600) from None
 
 
 class FacebookPublisher(Publisher):
@@ -279,12 +228,8 @@ class TikTokPublisher(Publisher):
     def publish(self, post: dict, progress=None) -> dict:
         from . import tiktok
         progress = progress or (lambda p, s: None)
-        # hashtags globaux TikTok (onglet Planification), lus au moment de l'envoi
-        post = {**post, "extra_tags": missing_tags(f"{post.get('title', '')} {post.get('description', '')}",
-                                                   load_settings()["tiktok_tags"])}
+        # les hashtags (ceux du clip et ceux choisis pour TikTok) sont déjà dans la légende, posés à la programmation
         if not post.get("account_id"):  # « TikTok (à la main) » : dépôt dans le dossier outbox
-            if post["extra_tags"]:
-                post["description"] = "\n\n".join(x for x in ((post.get("description") or "").strip(), " ".join(post["extra_tags"])) if x)
             return OutboxPublisher("tiktok").publish(post, progress)
         acc_id = _account(post, "tiktok")
         if not tiktok.installed():
@@ -295,6 +240,9 @@ class TikTokPublisher(Publisher):
                              f"{datetime.fromtimestamp(start):%d/%m à %H:%M}.", at=start, waiting=True)
         if not self.configured(acc_id):
             raise RuntimeError(f"Le compte TikTok « {accounts.get(acc_id)['label']} » n'est pas connecté : cliquez sur « Reconnecter ».")
+        st = load_settings()
+        if st["tiktok_music"]:
+            post = {**post, "music_db": st["tiktok_music_db"]}
         return tiktok.publish(post, progress)
 
 
@@ -323,11 +271,53 @@ class OutboxPublisher(Publisher):
         return {"manual": True, "path": str(d / f"{stem}.mp4")}
 
 
+class InstagramPublisher(Publisher):
+    """Reels Instagram programmés via Meta Business Suite piloté par Playwright (voir app/instagram.py).
+    Sans compte (account_id vide) : le clip est déposé dans data/outbox/instagram à l'heure prévue."""
+    name = "instagram"
+    schedules_natively = True  # avec un compte : envoi à la chaîne et « Programmer » de Meta Business Suite
+    multi = True
+
+    def configured(self, acc_id: str = "") -> bool:
+        from . import tiktok
+        if not tiktok.installed():
+            return False
+        if acc_id:
+            return accounts.instagram_marker(acc_id).exists()
+        return any(accounts.instagram_marker(a["id"]).exists() for a in accounts.of("instagram"))
+
+    def help(self) -> str:
+        return ("Compte Instagram professionnel (créateur ou entreprise) relié à une page Facebook. Ajoutez un compte : "
+                "une fenêtre Chrome s'ouvre sur Meta Business Suite, connectez-vous avec le Facebook qui gère ce compte "
+                "Instagram, elle se ferme toute seule. Les Reels sont programmés jusqu'à 28 jours à l'avance.")
+
+    def connect(self, acc_id: str) -> None:
+        from . import instagram
+        instagram.connect(acc_id)
+
+    def publish(self, post: dict, progress=None) -> dict:
+        from . import instagram, tiktok
+        progress = progress or (lambda p, s: None)
+        if not post.get("account_id"):  # « Instagram (à la main) » : dépôt dans le dossier outbox
+            return OutboxPublisher("instagram").publish(post, progress)
+        acc_id = _account(post, "instagram")
+        if not tiktok.installed():
+            raise RuntimeError("Playwright n'est pas installé : Instagram ne peut pas être programmé automatiquement.")
+        start = instagram.upload_window(post["scheduled_at"])
+        if start > time.time():
+            raise RetryLater(f"En attente : Meta Business Suite programme jusqu'à 28 jours ; envoi automatique le "
+                             f"{datetime.fromtimestamp(start):%d/%m à %H:%M}.", at=start, waiting=True)
+        if not self.configured(acc_id):
+            raise RuntimeError(f"Le compte Instagram « {accounts.get(acc_id)['label']} » n'est pas connecté : cliquez sur « Reconnecter ».")
+        return instagram.publish(post, progress)
+
+
 PUBLISHERS: dict[str, Publisher] = {
     "youtube": YouTubePublisher(),
     "facebook": FacebookPublisher(),
     "tiktok": TikTokPublisher(),
-    **{p: OutboxPublisher(p) for p in ("instagram", "linkedin", "x")},
+    "instagram": InstagramPublisher(),
+    **{p: OutboxPublisher(p) for p in ("linkedin", "x")},
 }
 NATIVE = [p for p, pub in PUBLISHERS.items() if pub.schedules_natively]
 

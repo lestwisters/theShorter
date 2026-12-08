@@ -9,6 +9,7 @@ officielle TikTok Studio, comme le ferait l'utilisateur.
 """
 from __future__ import annotations
 
+import random
 import re
 from datetime import datetime
 import threading
@@ -35,8 +36,8 @@ def installed() -> bool:
     return True
 
 
-def _launch(pw, acc_id: str):
-    profile = accounts.tiktok_profile(acc_id)
+def _launch(pw, acc_id: str, profile: Path | None = None):
+    profile = profile or accounts.tiktok_profile(acc_id)
     profile.mkdir(parents=True, exist_ok=True)
     errors = []
     for channel in ("chrome", "msedge", None):  # navigateur déjà installé en priorité
@@ -48,7 +49,7 @@ def _launch(pw, acc_id: str):
             )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{channel or 'chromium'} : {exc}")
-    raise RuntimeError("Impossible d'ouvrir Chrome pour TikTok. " + " | ".join(e[:120] for e in errors))
+    raise RuntimeError("Impossible d'ouvrir Chrome. " + " | ".join(e[:120] for e in errors))
 
 
 def _logged_in(ctx) -> bool:
@@ -146,11 +147,11 @@ def upload_window(scheduled_at: float) -> float:
     return scheduled_at - MAX_AHEAD
 
 
-def _snapshot(page, why: str) -> str:
+def _snapshot(page, why: str, site: str = "tiktok") -> str:
     """Capture d'écran pour comprendre un échec (la page TikTok change souvent)."""
     try:
         LOGS.mkdir(parents=True, exist_ok=True)
-        f = LOGS / f"tiktok_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        f = LOGS / f"{site}_{time.strftime('%Y%m%d_%H%M%S')}.png"
         page.screenshot(path=str(f), full_page=True)
         return f" (capture : {f})"
     except Exception:  # noqa: BLE001
@@ -269,6 +270,90 @@ def _set_schedule(page, when: datetime) -> None:
                            + _snapshot(page, "date"))
 
 
+# --------------------------------------------------------------------------- musique
+SOUNDS_BUTTON = ['button.editor-entrance:has-text("Sons")', 'button.editor-entrance:has-text("Sounds")']
+SOUND_ADD = '[role="tabpanel"] button.Button__root--shape-rounded'  # « + » de chaque son de l'onglet « Pour toi »
+VOLUME_DB = ['xpath=//div[contains(@class,"PropSettingGroup")][.//*[normalize-space()="Volume"]]//input',
+             'xpath=//*[contains(@class,"PropSettingInput")][.//*[normalize-space()="dB"]]//input']
+
+
+def _add_music(page, volume_db: float, progress) -> str:
+    """Ajoute un son proposé par TikTok (onglet « Pour toi », choisi au hasard) au volume voulu, en dB.
+    Retourne le nom du son. L'éditeur est refermé avec « Enregistrer » (rien n'est publié à ce stade)."""
+    btn = _first(page, SOUNDS_BUTTON, timeout=20)
+    if btn is None:
+        raise RuntimeError("bouton « Sons » introuvable")
+    btn.click()
+    page.wait_for_timeout(2500)
+    ok = _first(page, ['button:has-text("compris")', 'button:has-text("Got it")'], timeout=3)
+    if ok is not None:
+        ok.click()
+        page.wait_for_timeout(800)
+    adds = page.locator(SOUND_ADD)
+    end = time.time() + 30
+    while adds.count() == 0 and time.time() < end:
+        page.wait_for_timeout(500)
+    n = adds.count()
+    if not n:
+        raise RuntimeError("aucun son proposé par TikTok")
+    k = random.randrange(min(n, 20))
+    add = adds.nth(k)
+    add.scroll_into_view_if_needed()
+    row = add.evaluate("b => { let p = b; for (let i = 0; i < 5 && p; i++) { p = p.parentElement;"
+                       " if ((p.innerText || '').trim().split('\\n').length >= 2) break; } return p ? p.innerText : ''; }")
+    name = (row or "").strip().split("\n")[0][:80] or f"son n°{k + 1}"
+    progress(0.2, f"Ajout du son « {name} »…")
+    add.click()
+
+    vol = _first(page, VOLUME_DB, timeout=15)
+    if vol is None:
+        raise RuntimeError("réglage du volume introuvable")
+    want = f"{volume_db:g}"
+    for _ in range(3):
+        vol.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.type(want)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(600)
+        if vol.input_value().strip().replace(",", ".") in (want, f"{float(want):.1f}"):
+            break
+    else:
+        raise RuntimeError(f"volume affiché « {vol.input_value()} dB » au lieu de {want} dB")
+
+    page.keyboard.press("Tab")  # sort du champ de volume
+    page.wait_for_timeout(500)
+    saves = page.locator("button").filter(has_text=re.compile(r"^\s*(Enregistrer|Save)\s*$"))
+    save = next((saves.nth(i) for i in range(saves.count()) if saves.nth(i).is_visible()), None)
+    if save is None:
+        raise RuntimeError("bouton « Enregistrer » de l'éditeur introuvable")
+    save.click()
+    end = time.time() + 120  # TikTok applique le montage (quelques secondes à une minute)
+    while time.time() < end:
+        if not page.locator(".SideModuleRenderBox__headerTitle").first.is_visible() and _first(page, SOUNDS_BUTTON) is not None:
+            break
+        page.wait_for_timeout(1000)
+    else:
+        raise RuntimeError("l'éditeur de sons ne s'est pas refermé" + _snapshot(page, "music_save"))
+    page.wait_for_timeout(1500)
+    return name
+
+
+def _close_editor(page) -> None:
+    """Abandonne le montage en cours (après un échec de l'ajout de musique)."""
+    if _first(page, SOUNDS_BUTTON) is not None:
+        return
+    cancel = _first(page, ['button:text-is("Annuler")', 'button:text-is("Cancel")'], timeout=3)
+    if cancel is not None:
+        cancel.click()
+        page.wait_for_timeout(1000)
+        confirm = _first(page, ['button:has-text("Abandonner")', 'button:has-text("Discard")', 'button:has-text("Quitter")'], timeout=3)
+        if confirm is not None:
+            confirm.click()
+            page.wait_for_timeout(1000)
+    if _first(page, SOUNDS_BUTTON, timeout=10) is None:
+        raise RuntimeError("l'éditeur de sons de TikTok est resté ouvert")
+
+
 def publish(post: dict, progress, dry_run: bool = False) -> dict:
     acc_id = post["account_id"]
     """Envoie la vidéo sur TikTok Studio. Si la date est dans plus de 20 min, utilise « Programmer ».
@@ -303,6 +388,16 @@ def publish(post: dict, progress, dry_run: bool = False) -> dict:
             editor = _first(page, ['div[contenteditable="true"]'], timeout=90)
             if editor is None:
                 raise RuntimeError("TikTok n'a pas affiché l'écran de publication" + _snapshot(page, "editor"))
+
+            music, music_warning = "", ""
+            if post.get("music_db") is not None:  # son proposé par TikTok, au hasard, sous la voix
+                page.wait_for_timeout(2000)
+                try:
+                    music = _add_music(page, float(post["music_db"]), progress)
+                except Exception as exc:  # noqa: BLE001  (la vidéo part quand même, sans musique)
+                    music_warning = f"Musique non ajoutée : {exc}{_snapshot(page, 'music')}"
+                    _close_editor(page)
+                editor = _first(page, ['div[contenteditable="true"]'], timeout=30) or editor
             progress(0.25, "Ajout de la légende…")
             editor.click()
             page.keyboard.press("Control+A")
@@ -346,6 +441,7 @@ def publish(post: dict, progress, dry_run: bool = False) -> dict:
                 progress(1.0, "Essai à blanc terminé : tout est rempli, rien n'a été publié")
                 page.wait_for_timeout(8000)  # laisse le temps de regarder la fenêtre
                 return {"dry_run": True, "schedule": when.isoformat() if schedule else None, "capture": shot,
+                        "music": music, "music_warning": music_warning,
                         "button": button.inner_text().strip(), "button_e2e": button.get_attribute("data-e2e"),
                         "caption": editor.inner_text()[:300], "scheduled_shown": " ".join(_read_schedule(page)) if schedule else ""}
 
@@ -373,6 +469,10 @@ def publish(post: dict, progress, dry_run: bool = False) -> dict:
             progress(1.0, "Programmé sur TikTok" if schedule else "Publié sur TikTok")
             page.wait_for_timeout(2000)
             out = {"url": "https://www.tiktok.com/tiktokstudio/content", "studio": "https://www.tiktok.com/tiktokstudio/content"}
+            if music:
+                out["music"] = music
+            if music_warning:
+                out["warning"] = music_warning
             if schedule:
                 out["publish_at"] = when.timestamp()
             return out

@@ -112,7 +112,7 @@ async function loadJobs() {
   $("#jobs").innerHTML = jobs.map((j) => `
     <li data-id="${j.id}" class="${state.current === j.id ? "active" : ""}">
       <span class="name">${esc(j.name)}</span>
-      <span class="muted">${j.status === "done" ? j.n_clips + " clips" : j.status === "error" ? "erreur" : j.status === "cancelled" ? "annulé" : j.status === "queued" ? "en file" : Math.round(j.progress * 100) + " %"}</span>
+      <span class="muted">${j.status === "done" ? j.n_clips + " clips" : j.resumable && j.status !== "error" && j.status !== "cancelled" ? "⏸ interrompu" : j.status === "error" ? "erreur" : j.status === "cancelled" ? "annulé" : j.status === "queued" ? "en file" : Math.round(j.progress * 100) + " %"}</span>
     </li>`).join("") || `<li class="muted">Aucun projet</li>`;
   $$("#jobs li[data-id]").forEach((li) => li.addEventListener("click", () => openJob(li.dataset.id)));
 }
@@ -131,7 +131,7 @@ async function refreshJob() {
   let job;
   try { job = await api(`/api/jobs/${id}`); } catch { return; }
   if (id !== state.current) return;
-  const busy = job.status === "running" || job.status === "queued" || job.clips.some((c) => c.status === "running" || c.status === "queued");
+  const busy = !job.resumable && (job.status === "running" || job.status === "queued" || job.clips.some((c) => c.status === "running" || c.status === "queued"));
   const sig = JSON.stringify([job.status, job.step, job.queue_ahead, job.queue_current, Math.round(job.progress * 100), job.clips.map((c) => [c.status, c.version, Math.round((c.progress || 0) * 20)])]);
   if (sig !== lastRender) {
     lastRender = sig;
@@ -150,6 +150,7 @@ function renderJob(job, busy) {
       <h2>${esc(job.name)}</h2>
       ${job.clips.some((c) => c.status === "done") ? `<button class="small" id="open-job">📂 Ouvrir le dossier</button>` : ""}
       ${busy ? `<button class="small" id="cancel-job">Annuler</button>` : ""}
+      ${job.resumable ? `<button class="small primary" id="resume-job">▶ Reprendre</button>` : ""}
       ${!busy && job.clips.length ? `<select class="small" id="rerender-style" title="Style des sous-titres pour le re-rendu">
         <option value="__keep">Sous-titres : style du projet</option>
         ${stylePresets.map((p) => `<option value="${esc(p.id)}"${p.id === "" ? " selected" : ""}>Sous-titres : ${esc(p.label)}</option>`).join("")}
@@ -160,7 +161,8 @@ function renderJob(job, busy) {
     ${job.status === "queued"
       ? `<div class="queue">⏳ En file d'attente : ${job.queue_ahead} projet(s) à traiter avant celui-ci${job.queue_current ? ` — en cours : <b>${esc(job.queue_current)}</b>` : ""}. Il démarrera automatiquement.</div>`
       : busy ? `<div class="muted">${esc(job.step)} — ${Math.round(job.progress * 100)} %</div><div class="progress"><div style="width:${job.progress * 100}%"></div></div>` : ""}
-    ${job.status === "cancelled" ? `<div class="muted">Projet annulé.</div>` : ""}
+    ${job.resumable && (job.status === "running" || job.status === "queued") ? `<div class="queue">⏸ Traitement interrompu à l'étape « ${esc(job.step)} » (${Math.round(job.progress * 100)} %). Cliquez sur <b>Reprendre</b> : la transcription déjà faite et les clips déjà rendus sont conservés.</div>` : ""}
+    ${job.status === "cancelled" ? `<div class="muted">Projet annulé.${job.resumable ? " Cliquez sur <b>Reprendre</b> pour le relancer là où il s'était arrêté." : ""}</div>` : ""}
     ${job.error ? `<div class="error">⚠ ${esc(job.error)}</div>` : ""}
     <div class="note">${esc(job.note || "")}${job.meta ? ` · Source ${job.meta.width}×${job.meta.height}, ${fmtT(job.meta.duration)}` : ""}${job.language ? ` · langue : ${esc(job.language)}` : ""}</div>`;
   const clips = job.clips.map((c, i) => {
@@ -212,6 +214,15 @@ function renderJob(job, busy) {
     }
     lastRender = "";
     refreshJob();
+  };
+  const resumeBtn = $("#resume-job");
+  if (resumeBtn) resumeBtn.onclick = async () => {
+    resumeBtn.disabled = true;
+    try { await api(`/api/jobs/${job.id}/resume`, { method: "POST" }); } catch (e) { alert(e.message); }
+    lastRender = "";
+    clearTimeout(state.pollTimer);
+    refreshJob();
+    loadJobs();
   };
   const cancelBtn = $("#cancel-job");
   if (cancelBtn) cancelBtn.onclick = async () => {
@@ -265,14 +276,16 @@ function targets() {
   for (const p of state.platforms) {
     if (p.multi) {
       for (const a of p.accounts || []) out.push({ id: `${p.id}:${a.id}`, platform: p.id, label: `${p.label} · ${a.label}`, configured: a.configured, mode: "api" });
-      if (p.id === "tiktok") out.push({ id: "tiktok", platform: "tiktok", label: "TikTok (à la main)", configured: true, mode: "outbox" });
+      if (p.id === "tiktok" || p.id === "instagram") out.push({ id: p.id, platform: p.id, label: `${p.id === "tiktok" ? "TikTok" : "Instagram"} (à la main)`, configured: true, mode: "outbox" });
     } else out.push({ id: p.id, platform: p.id, label: p.label, configured: p.configured, mode: p.mode });
   }
   return out;
 }
 const postTarget = (p) => (p.account_id ? `${p.platform}:${p.account_id}` : p.platform);
 const targetLabel = (id) => (targets().find((t) => t.id === id) || {}).label || id;
-const isNative = (p) => !!p.account_id && (p.platform === "youtube" || p.platform === "tiktok");
+const isNative = (p) => !!p.account_id && ["youtube", "tiktok", "instagram"].includes(p.platform);
+const SITE = { youtube: "YouTube", tiktok: "TikTok", instagram: "Instagram" };
+const STUDIO = { youtube: "YouTube Studio", tiktok: "TikTok Studio", instagram: "Meta Business Suite" };
 
 function targetChecks(name, checked) {
   const ts = targets();
@@ -280,7 +293,7 @@ function targetChecks(name, checked) {
   return ts.map((t) => {
     const off = t.mode === "api" && !t.configured;
     return `<label class="check${off ? " bt-off" : ""}" title="${off ? "Compte à (re)connecter dans l'onglet Planification" : ""}"><input type="checkbox"${name ? ` name="${name}"` : ""} value="${esc(t.id)}"${off ? " disabled" : def.includes(t.id) ? " checked" : ""}> ${esc(t.label)}${t.mode === "outbox" ? " 📥" : off ? " (à connecter)" : " ✅"}</label>`;
-  }).join("") + (ts.some((t) => t.mode === "api" && t.platform !== "facebook") ? "" : `<p class="muted small">Ajoutez vos chaînes YouTube et comptes TikTok dans l'onglet Planification.</p>`);
+  }).join("") + (ts.some((t) => t.mode === "api" && t.platform !== "facebook") ? "" : `<p class="muted small">Ajoutez vos chaînes YouTube et comptes TikTok / Instagram dans l'onglet Planification.</p>`);
 }
 
 // même règle que le serveur : « fyp, #PourToi » → ["#fyp", "#PourToi"]
@@ -307,13 +320,16 @@ async function loadPlatforms() {
         <input placeholder="${p.id === "youtube" ? "Nom de la chaîne (ex. Ma chaîne gaming)" : "Nom du compte (ex. @moncompte)"}" data-acc-new="${p.id}">
         <button class="small" data-acc-add="${p.id}">+ Ajouter ${p.id === "youtube" ? "une chaîne" : "un compte"}</button>
       </div>
-      ${p.id === "tiktok" ? `
+      ${SITE[p.id] ? `
       <div class="tags-global">
-        <label for="tt-tags"><b>Hashtags ajoutés à toutes les vidéos TikTok</b></label>
-        <div class="acc-add"><input id="tt-tags" placeholder="ex. #fyp #pourtoi #gaming" value="${esc((state.social.tiktok_tags || []).join(" "))}">
-          <button class="small" id="tt-tags-save">Enregistrer</button></div>
-        <div class="tag-chips" id="tt-tags-chips"></div>
-        <p class="muted small">Ajoutés à la fin de la légende de chaque vidéo TikTok (tous les comptes, y compris celles déjà programmées et pas encore envoyées). Un hashtag déjà présent dans la légende n'est pas répété.</p>
+        <label for="tags-${p.id}"><b>Hashtags par défaut pour ${SITE[p.id]}</b></label>
+        <div class="acc-add"><input id="tags-${p.id}" data-tags="${p.id}" placeholder="${{ youtube: "ex. #shorts #gaming", tiktok: "ex. #fyp #pourtoi #gaming", instagram: "ex. #reels #gaming" }[p.id]}" value="${esc((state.social[p.id + "_tags"] || []).join(" "))}">
+          <button class="small" data-tags-save="${p.id}">Enregistrer</button></div>
+        <div class="tag-chips" data-tags-chips="${p.id}"></div>
+        ${p.id === "tiktok" ? `<label class="check tt-music"><input type="checkbox" id="tt-music"${state.social.tiktok_music !== false ? " checked" : ""}>
+          Ajouter un son proposé par TikTok (choisi au hasard) sous la voix, à
+          <input type="number" id="tt-music-db" min="-60" max="0" step="1" value="${state.social.tiktok_music_db ?? -20}"> dB</label>` : ""}
+        <p class="muted small">Proposés automatiquement dans les fenêtres « Programmer » (modifiables à ce moment-là), en plus des hashtags du clip.${p.id === "youtube" ? " YouTube ignore tout au-delà de 15 hashtags." : ""}</p>
       </div>` : ""}
     </div>` : `
     <div class="platform">
@@ -321,28 +337,40 @@ async function loadPlatforms() {
       <p>${esc(p.help)}</p>
     </div>`).join("");
 
-  const tagsIn = $("#tt-tags");
-  if (tagsIn) {
+  const music = $("#tt-music"), musicDb = $("#tt-music-db");
+  if (music) {
+    const saveMusic = async () => {
+      try {
+        state.social = await api("/api/social-settings", { method: "PUT", body: JSON.stringify({ tiktok_music: music.checked, tiktok_music_db: +musicDb.value || -20 }) });
+        musicDb.value = state.social.tiktok_music_db;
+      } catch (e) { alert(e.message); }
+    };
+    music.onchange = saveMusic;
+    musicDb.onchange = saveMusic;
+  }
+  $$("[data-tags]").forEach((tagsIn) => {
+    const key = tagsIn.dataset.tags + "_tags";
+    const btn = $(`[data-tags-save="${tagsIn.dataset.tags}"]`);
     const chips = () => {
       const tags = normTags(tagsIn.value);
-      const saved = (state.social.tiktok_tags || []).join(" ") === tags.join(" ");
-      $("#tt-tags-chips").innerHTML = tags.map((t) => `<span class="tag-chip">${esc(t)}</span>`).join("") +
-        (tags.length ? "" : `<span class="muted small">Aucun hashtag global.</span>`);
-      $("#tt-tags-save").textContent = saved ? "Enregistré ✓" : "Enregistrer";
-      $("#tt-tags-save").disabled = saved;
+      const saved = (state.social[key] || []).join(" ") === tags.join(" ");
+      $(`[data-tags-chips="${tagsIn.dataset.tags}"]`).innerHTML = tags.map((t) => `<span class="tag-chip">${esc(t)}</span>`).join("") +
+        (tags.length ? "" : `<span class="muted small">Aucun hashtag par défaut.</span>`);
+      btn.textContent = saved ? "Enregistré ✓" : "Enregistrer";
+      btn.disabled = saved;
     };
     const save = async () => {
       try {
-        state.social = await api("/api/social-settings", { method: "PUT", body: JSON.stringify({ tiktok_tags: normTags(tagsIn.value) }) });
-        tagsIn.value = state.social.tiktok_tags.join(" ");
+        state.social = await api("/api/social-settings", { method: "PUT", body: JSON.stringify({ [key]: normTags(tagsIn.value) }) });
+        tagsIn.value = state.social[key].join(" ");
         chips();
       } catch (e) { alert(e.message); }
     };
     tagsIn.oninput = chips;
     tagsIn.onkeydown = (e) => { if (e.key === "Enter") save(); };
-    $("#tt-tags-save").onclick = save;
+    btn.onclick = save;
     chips();
-  }
+  });
   $$("[data-acc-add]").forEach((b) => (b.onclick = async () => {
     const input = $(`[data-acc-new="${b.dataset.accAdd}"]`);
     try {
@@ -406,7 +434,18 @@ async function scheduleClip(job, i) {
   d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
   f.when.value = d.toISOString().slice(0, 16);
   f.title.value = c.title || "";
-  f.description.value = [c.description, (c.hashtags || []).map((h) => (h.startsWith("#") ? h : "#" + h)).join(" ")].filter(Boolean).join("\n\n");
+  f.description.value = shortText(c.description);
+  f.yt_tags.value = normTags([...(c.hashtags || []), ...(state.social.youtube_tags || [])].join(" ")).join(" ");
+  f.tt_tags.value = normTags([...(c.hashtags || []), ...(state.social.tiktok_tags || [])].join(" ")).join(" ");
+  f.ig_tags.value = normTags([...(c.hashtags || []), ...(state.social.instagram_tags || [])].join(" ")).join(" ");
+  const showTags = () => {
+    const on = $$("#sch-platforms input:checked").map((x) => x.value.split(":")[0]);
+    $("#sch-yt-tags").style.display = on.includes("youtube") ? "" : "none";
+    $("#sch-tt-tags").style.display = on.includes("tiktok") ? "" : "none";
+    $("#sch-ig-tags").style.display = on.includes("instagram") ? "" : "none";
+  };
+  $$("#sch-platforms input").forEach((x) => (x.onchange = showTags));
+  showTags();
   const dlg = $("#dlg-schedule");
   dlg.returnValue = "";
   dlg.showModal();
@@ -418,11 +457,20 @@ async function scheduleClip(job, i) {
       const posts = await api("/api/schedule", { method: "POST", body: JSON.stringify({
         job_id: job.id, clip_index: i, platforms, when: f.when.value, title: f.title.value,
         description: f.description.value, privacy: f.privacy.value,
+        youtube_tags: normTags(f.yt_tags.value), tiktok_tags: normTags(f.tt_tags.value), instagram_tags: normTags(f.ig_tags.value),
       }) });
       showUploadProgress(posts.map((x) => x.id), () => `/media/${job.id}/clips/${c.thumb}`,
         targetLabel);
     } catch (e) { alert(e.message); }
   };
+}
+
+// description de publication : les deux premières phrases (comme le serveur)
+function shortText(text, sentences = 2, limit = 300) {
+  const t = (text || "").replace(/\s+/g, " ").trim();
+  let out = t.split(/(?<=[.!?…])\s+/).slice(0, sentences).join(" ");
+  if (out.length > limit) out = out.slice(0, limit).replace(/\s+\S*$/, "").replace(/[,;:]$/, "") + "…";
+  return out;
 }
 
 // programmation groupée : tous les clips, 1 ou 2 par jour aux heures choisies
@@ -452,6 +500,18 @@ async function scheduleAll(job) {
   const tomorrow = new Date(Date.now() + 86400e3);
   f.start.value = `${tomorrow.getFullYear()}-${pad2(tomorrow.getMonth() + 1)}-${pad2(tomorrow.getDate())}`;
   for (const k of ["per_day", "t1", "t2", "order", "privacy"]) if (saved[k]) f[k].value = saved[k];
+  f.yt_tags.value = (state.social.youtube_tags || []).join(" ");
+  f.tt_tags.value = (state.social.tiktok_tags || []).join(" ");
+  f.ig_tags.value = (state.social.instagram_tags || []).join(" ");
+  f.clip_tags.checked = saved.clip_tags !== false;
+  const showTags = () => {
+    const on = $$("#bt-platforms input:checked").map((x) => x.value.split(":")[0]);
+    $("#bt-yt-tags").style.display = on.includes("youtube") ? "" : "none";
+    $("#bt-tt-tags").style.display = on.includes("tiktok") ? "" : "none";
+    $("#bt-ig-tags").style.display = on.includes("instagram") ? "" : "none";
+  };
+  $$("#bt-platforms input").forEach((x) => (x.onchange = showTags));
+  showTags();
 
   let already = new Set(), taken = new Set();
   try {
@@ -496,9 +556,14 @@ async function scheduleAll(job) {
     const platforms = $$("#bt-platforms input:checked").map((x) => x.value);
     if (!platforms.length) { alert("Choisissez au moins une plateforme."); return; }
     if (!f._plan.length) { alert("Aucun clip à programmer."); return; }
-    localStorage.setItem("batchSchedule", JSON.stringify({ platforms, per_day: f.per_day.value, t1: f.t1.value, t2: f.t2.value, order: f.order.value, privacy: f.privacy.value }));
+    localStorage.setItem("batchSchedule", JSON.stringify({ platforms, per_day: f.per_day.value, t1: f.t1.value, t2: f.t2.value, order: f.order.value, privacy: f.privacy.value, clip_tags: f.clip_tags.checked }));
     try {
-      const posts = await api("/api/schedule/batch", { method: "POST", body: JSON.stringify({ job_id: job.id, platforms, items: f._plan, privacy: f.privacy.value }) });
+      const posts = await api("/api/schedule/batch", { method: "POST", body: JSON.stringify({
+        job_id: job.id, platforms, items: f._plan, privacy: f.privacy.value,
+        youtube_tags: normTags(f.yt_tags.value), tiktok_tags: normTags(f.tt_tags.value), instagram_tags: normTags(f.ig_tags.value),
+        clip_tags: f.clip_tags.checked,
+      }) });
+      state.social = { ...state.social, youtube_tags: normTags(f.yt_tags.value), tiktok_tags: normTags(f.tt_tags.value), instagram_tags: normTags(f.ig_tags.value) };
       showUploadProgress(posts.map((x) => x.id), (x) => (job.clips[x.clip_index] ? `/media/${job.id}/clips/${job.clips[x.clip_index].thumb}` : ""),
         targetLabel);
     } catch (e) { alert(e.message); }
@@ -552,9 +617,9 @@ function postLine(p, label) {
   const pct = Math.round((p.progress || 0) * 100);
   let icon, text, extra = "";
   if (p.status === "published" && res.publish_at && res.publish_at * 1000 > Date.now()) {
-    const site = p.platform === "tiktok" ? "TikTok" : "YouTube";
+    const site = SITE[p.platform] || p.platform;
     icon = "📅"; text = `Envoyé sur ${site} · mise en ligne programmée le ${fmtDate(res.publish_at)}`;
-    if (res.studio) extra += `<a href="${esc(res.studio)}" target="_blank">Voir dans ${site} Studio ↗</a>`;
+    if (res.studio) extra += `<a href="${esc(res.studio)}" target="_blank">Voir dans ${STUDIO[p.platform] || site} ↗</a>`;
     if (res.warning) extra += `<div class="up-warn">⚠ ${esc(res.warning)}</div>`;
   } else if (p.status === "published") {
     icon = "✅"; text = res.publish_at ? `En ligne depuis le ${fmtDate(res.publish_at)}` : "Publié";
@@ -574,7 +639,7 @@ function postLine(p, label) {
     icon = "⏸"; text = p.error || "Nouvel essai plus tard";
     extra = `<button class="small" data-retry="${p.id}">Réessayer maintenant</button>`;
   } else if (isNative(p) && p.scheduled_at * 1000 > Date.now() + 60e3) {
-    icon = "⏳"; text = `En attente d'envoi sur ${p.platform === "tiktok" ? "TikTok" : "YouTube"} (mise en ligne le ${fmtDate(p.scheduled_at)})`;
+    icon = "⏳"; text = `En attente d'envoi sur ${SITE[p.platform] || p.platform} (mise en ligne le ${fmtDate(p.scheduled_at)})`;
   } else if (p.scheduled_at * 1000 > Date.now() + 60e3) {
     const auto = p.platform === "facebook";
     icon = "🕒"; text = `Programmé le ${fmtDate(p.scheduled_at)} ${auto ? "(publié automatiquement à cette heure-là, laissez theShorter ouvert)" : "(copié dans le dossier à cette heure-là)"}`;
